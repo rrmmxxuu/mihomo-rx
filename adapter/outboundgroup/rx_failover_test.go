@@ -173,6 +173,41 @@ func rxRealFails(g *URLTest, p C.Proxy) int {
 	return len(g.rx.realFails[p])
 }
 
+const rxMetaTarget = "example.com" // rxTargetKey(rxMeta(t))
+
+// rxBlamed reports whether p carries a live per-target blame for target.
+func rxBlamed(g *URLTest, p C.Proxy, target string) bool {
+	g.rx.mu.Lock()
+	defer g.rx.mu.Unlock()
+	return g.rx.targetBadLocked(target, p, time.Now())
+}
+
+// rxTargetEntries counts the per-target entries of all members.
+func rxTargetEntries(g *URLTest) int {
+	g.rx.mu.Lock()
+	defer g.rx.mu.Unlock()
+	n := 0
+	for _, members := range g.rx.targetFails {
+		n += len(members)
+	}
+	return n
+}
+
+// rxBlamedForTarget asserts the blame of one proof: p avoided for target only.
+func rxBlamedForTarget(t *testing.T, g *URLTest, p C.Proxy, target string) {
+	t.Helper()
+	require.Eventually(t, func() bool { return rxBlamed(g, p, target) }, time.Second, 5*time.Millisecond)
+	assert.Equal(t, 0, rxRealFails(g, p), "one target: no group-wide failure")
+	assert.False(t, rxIsSuspect(g, p), "one target: not suspect")
+}
+
+// rxNoBlame asserts that no blame of either kind was given.
+func rxNoBlame(t *testing.T, g *URLTest, p C.Proxy, msgAndArgs ...any) {
+	t.Helper()
+	assert.Equal(t, 0, rxRealFails(g, p), msgAndArgs...)
+	assert.Equal(t, 0, rxTargetEntries(g), msgAndArgs...)
+}
+
 func rxWaiting(g *URLTest) int {
 	g.rx.wmu.Lock()
 	defer g.rx.wmu.Unlock()
@@ -236,10 +271,10 @@ func TestRXFailoverSilentNode(t *testing.T) {
 	assert.Less(t, took, 1500*time.Millisecond)
 	assert.Equal(t, int32(1), b.dials.Load())
 
-	// the blame follows the winning bytes right after the lock is released
-	require.Eventually(t, func() bool { return rxRealFails(g, a) == 1 }, time.Second, 5*time.Millisecond)
-	assert.True(t, rxIsSuspect(g, a))
-	assert.Equal(t, "b", g.fast(false).Name(), "selection leaves the blamed node at once")
+	// the blame follows the winning bytes right after the lock is released, for this
+	// target only: the group's choice stays
+	rxBlamedForTarget(t, g, a, rxMetaTarget)
+	assert.Equal(t, "a", g.fast(false).Name(), "one target does not move the group")
 	assert.Equal(t, C.Chain{"b", "g"}, c.Chains())
 
 	// the connection keeps working on b, and is a pass-through now
@@ -255,15 +290,9 @@ func TestRXFailoverSilentNode(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "more", string(more))
 	assert.Equal(t, 0, rxWaiting(g))
-
-	// the real failure stays in the score after a passing health check clears the mark
-	a.add(100)
-	g.fastSingle.Reset()
 	g.rx.mu.Lock()
-	assert.Equal(t, int64(100+rxDefaultFailPenalty), g.rx.score(a, rxTestURL))
+	assert.Equal(t, int64(100), g.rx.score(a, rxTestURL), "per-target blame is not in the score")
 	g.rx.mu.Unlock()
-	assert.Equal(t, "b", g.fast(false).Name())
-	assert.False(t, rxIsSuspect(g, a), "the selection dropped the mark")
 }
 
 // A refused dial is retried through the other member at once; the blame waits for b's
@@ -277,12 +306,11 @@ func TestRXFailoverDialRefused(t *testing.T) {
 	require.NoError(t, err)
 	defer c.Close()
 	assert.Equal(t, C.Chain{"b", "g"}, c.Chains())
-	assert.False(t, rxIsSuspect(g, a), "no blame before b answered")
+	assert.False(t, rxBlamed(g, a, rxMetaTarget), "no blame before b answered")
 	got, err := rxExchange(t, c, 2*time.Second)
 	require.NoError(t, err)
 	assert.Equal(t, rxHello, got)
-	assert.True(t, rxIsSuspect(g, a))
-	assert.Equal(t, 1, rxRealFails(g, a))
+	rxBlamedForTarget(t, g, a, rxMetaTarget)
 	assert.Equal(t, int32(1), a.dials.Load())
 	assert.Equal(t, int32(1), b.dials.Load())
 }
@@ -297,6 +325,7 @@ func TestRXFailoverDestinationDown(t *testing.T) {
 		assert.Equal(t, int32(1), b.dials.Load())
 		assert.False(t, rxIsSuspect(g, a))
 		assert.False(t, rxIsSuspect(g, b))
+		assert.Equal(t, 0, rxTargetEntries(g))
 	})
 	t.Run("both close before a reply", func(t *testing.T) {
 		eof := rxServe(t, rxCloseAtOnce)
@@ -308,7 +337,7 @@ func TestRXFailoverDestinationDown(t *testing.T) {
 		_, err = rxExchange(t, c, 2*time.Second)
 		require.Error(t, err)
 		assert.Equal(t, int32(1), b.dials.Load(), "the early close was retried once")
-		assert.Equal(t, 0, rxRealFails(g, a))
+		rxNoBlame(t, g, a)
 		assert.False(t, rxIsSuspect(g, a))
 	})
 	t.Run("both silent", func(t *testing.T) {
@@ -323,7 +352,7 @@ func TestRXFailoverDestinationDown(t *testing.T) {
 		assert.True(t, errors.Is(err, os.ErrDeadlineExceeded), "%v", err)
 		assert.Equal(t, int32(1), b.dials.Load(), "one retry only, the second connection has no timer")
 		assert.Equal(t, int32(1), a.dials.Load())
-		assert.Equal(t, 0, rxRealFails(g, a))
+		rxNoBlame(t, g, a)
 	})
 	t.Run("slow destination", func(t *testing.T) {
 		slow := rxServe(t, rxEchoAfter(900*time.Millisecond)) // slower than T through both
@@ -336,7 +365,7 @@ func TestRXFailoverDestinationDown(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, rxHello, got)
 		assert.Equal(t, int32(1), b.dials.Load())
-		assert.Equal(t, 0, rxRealFails(g, a), "b answered after T too: no proof against a")
+		rxNoBlame(t, g, a, "b answered after T too: no proof against a")
 		assert.False(t, rxIsSuspect(g, a))
 	})
 }
@@ -363,7 +392,7 @@ func TestRXFailoverFirstAnswerWins(t *testing.T) {
 	assert.Equal(t, rxHello, got)
 	assert.Equal(t, int32(1), b.dials.Load())
 	assert.Eventually(t, bCanceled.Load, time.Second, 10*time.Millisecond, "the retry's dial is canceled")
-	assert.Equal(t, 0, rxRealFails(g, a))
+	rxNoBlame(t, g, a)
 	assert.Equal(t, C.Chain{"a", "g"}, c.Chains())
 }
 
@@ -510,7 +539,7 @@ func TestRXFailoverWaitersReleasedOnProof(t *testing.T) {
 	}
 	assert.Less(t, time.Since(start), 1500*time.Millisecond, "released long before their own 3 s timers")
 	assert.Equal(t, int32(3), b.dials.Load())
-	assert.Equal(t, 1, rxRealFails(g, a), "one incident, charged once")
+	rxBlamedForTarget(t, g, a, rxMetaTarget) // one target, however many connections
 	assert.Equal(t, 0, rxWaiting(g))
 }
 
@@ -564,7 +593,7 @@ func TestRXFailoverCloseDuringRetry(t *testing.T) {
 		}
 		assert.Eventually(t, canceled.Load, time.Second, 10*time.Millisecond)
 		assert.Equal(t, 0, rxWaiting(g))
-		assert.Equal(t, 0, rxRealFails(g, a))
+		rxNoBlame(t, g, a)
 	})
 
 	t.Run("late dial result is closed", func(t *testing.T) {
@@ -700,7 +729,8 @@ func TestRXFailoverUDP(t *testing.T) {
 	assert.Equal(t, C.Chain{"DIRECT", "g"}, pc.Chains())
 	_ = pc.Close()
 	assert.True(t, rxIsSuspect(g, a))
-	assert.Equal(t, 1, rxRealFails(g, a))
+	assert.Equal(t, 1, rxRealFails(g, a), "a listen is blamed for the group")
+	assert.Equal(t, 0, rxTargetEntries(g))
 
 	a2, b2 := rxFoNodeOf("a", rxRefuse, 100), rxFoNodeOf("b", rxRefuse, 200)
 	a2.listen, b2.listen = listenFail, listenFail
@@ -716,8 +746,8 @@ func TestRXRealFailsInScore(t *testing.T) {
 	q := rxNode("q", 150)
 	g := rxGroup(t, URLTestOption{Failover: true, ScoreWindow: 10}, p, q)
 	r := g.rx
-	r.charge(g, p)
-	r.charge(g, p) // same incident
+	r.charge(g, p, "")
+	r.charge(g, p, "") // same incident
 	r.mu.Lock()
 	assert.Equal(t, int64(1100), r.score(p, rxTestURL))
 	r.realFails[p] = []time.Time{time.Now().Add(-11 * time.Minute), time.Now().Add(-9 * time.Minute), time.Now()}
@@ -823,7 +853,7 @@ func TestRXFailoverDropsStaleBytes(t *testing.T) {
 	}, 2*time.Second, 5*time.Millisecond, "the retry replaced the connection")
 	close(release) // a's late bytes arrive now, before b's echo
 	assert.Equal(t, rxHello, <-got)
-	require.Eventually(t, func() bool { return rxRealFails(g, a) == 1 }, time.Second, 5*time.Millisecond)
+	rxBlamedForTarget(t, g, a, rxMetaTarget)
 }
 
 // Review: a ClientHello split across writes is still recognised.
@@ -875,11 +905,11 @@ func TestRXFailoverHangingDial(t *testing.T) {
 		defer c.Close()
 		assert.Less(t, time.Since(start), 600*time.Millisecond, "a gets half the time at most")
 		assert.Equal(t, int32(1), b.dials.Load())
-		assert.False(t, rxIsSuspect(g, a), "no blame before b answered")
+		assert.False(t, rxBlamed(g, a, rxMetaTarget), "no blame before b answered")
 		got, err := rxExchange(t, c, 2*time.Second)
 		require.NoError(t, err)
 		assert.Equal(t, rxHello, got)
-		assert.True(t, rxIsSuspect(g, a))
+		rxBlamedForTarget(t, g, a, rxMetaTarget)
 	})
 	t.Run("late member wins when the other fails", func(t *testing.T) {
 		a := rxFoNodeOf("a", func(ctx context.Context, k int32) (net.Conn, error) {
@@ -895,7 +925,7 @@ func TestRXFailoverHangingDial(t *testing.T) {
 		got, err := rxExchange(t, c, 2*time.Second)
 		require.NoError(t, err)
 		assert.Equal(t, rxHello, got)
-		assert.Equal(t, 0, rxRealFails(g, a))
+		rxNoBlame(t, g, a)
 	})
 	t.Run("abandoned late connection is closed", func(t *testing.T) {
 		var late atomic.Pointer[trackedConn]
@@ -945,7 +975,7 @@ func TestRXFailoverRaceFirstMemberWins(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, rxHello, got)
 	assert.Equal(t, int32(1), b.dials.Load(), "the retry happened at T")
-	assert.Equal(t, 0, rxRealFails(g, a))
+	rxNoBlame(t, g, a)
 	assert.False(t, rxIsSuspect(g, a))
 	assert.Equal(t, C.Chain{"a", "g"}, c.Chains())
 	assert.Eventually(t, func() bool { tc := bConn.Load(); return tc != nil && tc.closed.Load() },
@@ -991,7 +1021,7 @@ func TestRXFailoverRaceWithPipes(t *testing.T) {
 	_, err = io.ReadFull(c, reply)
 	require.NoError(t, err)
 	assert.Equal(t, "working primary", string(reply))
-	assert.Equal(t, 0, rxRealFails(g, a))
+	rxNoBlame(t, g, a)
 }
 
 func rxHang(ctx context.Context, _ int32) (net.Conn, error) {
@@ -1030,7 +1060,7 @@ func TestRXFailoverDialBlameIsFair(t *testing.T) {
 		c := exchange(t, g)
 		assert.Equal(t, C.Chain{"b", "g"}, c.Chains())
 		settle()
-		assert.Equal(t, 0, rxRealFails(g, a))
+		rxNoBlame(t, g, a)
 		assert.False(t, rxIsSuspect(g, a))
 	})
 	t.Run("other member answers within the budget", func(t *testing.T) {
@@ -1038,7 +1068,7 @@ func TestRXFailoverDialBlameIsFair(t *testing.T) {
 		b := rxFoNodeOf("b", rxDialTo(ok), 200)
 		g := rxFoGroup(t, rxFoOpt, a, b)
 		exchange(t, g)
-		assert.Equal(t, 1, rxRealFails(g, a))
+		rxBlamedForTarget(t, g, a, rxMetaTarget)
 	})
 	t.Run("late first member connects first", func(t *testing.T) {
 		var bConn atomic.Pointer[trackedConn]
@@ -1060,14 +1090,14 @@ func TestRXFailoverDialBlameIsFair(t *testing.T) {
 		assert.Equal(t, int32(1), b.dials.Load())
 		assert.Eventually(t, func() bool { tc := bConn.Load(); return tc != nil && tc.closed.Load() },
 			3*time.Second, 10*time.Millisecond, "the losing dial is closed")
-		assert.Equal(t, 0, rxRealFails(g, a))
+		rxNoBlame(t, g, a)
 	})
 	t.Run("refused: blamed whenever the other answers", func(t *testing.T) {
 		a := rxFoNodeOf("a", rxRefuse, 100)
 		b := rxFoNodeOf("b", rxDialTo(slowReply), 200)
 		g := rxFoGroup(t, rxFoOpt, a, b)
 		exchange(t, g)
-		assert.Equal(t, 1, rxRealFails(g, a))
+		rxBlamedForTarget(t, g, a, rxMetaTarget)
 	})
 	timeoutErr := func(context.Context, int32) (net.Conn, error) {
 		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
@@ -1078,14 +1108,14 @@ func TestRXFailoverDialBlameIsFair(t *testing.T) {
 		g := rxFoGroup(t, rxFoOpt, a, b)
 		exchange(t, g)
 		settle()
-		assert.Equal(t, 0, rxRealFails(g, a))
+		rxNoBlame(t, g, a)
 	})
 	t.Run("own timeout: other member answers within T", func(t *testing.T) {
 		a := rxFoNodeOf("a", timeoutErr, 100)
 		b := rxFoNodeOf("b", rxDialTo(ok), 200)
 		g := rxFoGroup(t, rxFoOpt, a, b)
 		exchange(t, g)
-		assert.Equal(t, 1, rxRealFails(g, a))
+		rxBlamedForTarget(t, g, a, rxMetaTarget)
 	})
 }
 
@@ -1105,21 +1135,35 @@ func TestRXCascadeGuard(t *testing.T) {
 	r.suspect[e] = earlier // e.g. from a recheck
 	r.mu.Unlock()
 
-	r.charge(g, a)
-	r.charge(g, b)
-	assert.True(t, rxIsSuspect(g, a))
+	old := time.Now().Add(-2 * time.Minute)
+	r.mu.Lock()
+	r.targetFails["old.com"] = map[C.Proxy]time.Time{d: old} // blame from before the window
+	r.mu.Unlock()
+
+	// both kinds of blame count: a for one target, b for the group
+	r.charge(g, a, "t1.com")
+	r.charge(g, b, "")
+	assert.True(t, rxBlamed(g, a, "t1.com"))
+	assert.False(t, rxIsSuspect(g, a))
 	assert.True(t, rxIsSuspect(g, b))
 	assert.Equal(t, 1, rxRealFails(g, b))
 
-	r.charge(g, c) // third distinct member within 60 s
+	r.charge(g, c, "t2.com") // third distinct member within 60 s
 	for _, p := range []C.Proxy{a, b, c} {
 		assert.False(t, rxIsSuspect(g, p), p.Name())
 		assert.Equal(t, 0, rxRealFails(g, p), p.Name())
 	}
+	assert.False(t, rxBlamed(g, a, "t1.com"), "per-target blame of the window is taken back")
+	assert.False(t, rxBlamed(g, c, "t2.com"))
+	assert.True(t, rxBlamed(g, d, "old.com"), "blame from before the window stays")
+	assert.Equal(t, 1, rxTargetEntries(g))
 	assert.True(t, rxIsSuspect(g, e), "a mark from a recheck stays")
-	r.charge(g, d) // held
+	r.charge(g, d, "") // held
+	r.charge(g, e, rxMetaTarget)
 	assert.False(t, rxIsSuspect(g, d))
 	assert.Equal(t, 0, rxRealFails(g, d))
+	assert.False(t, rxBlamed(g, e, rxMetaTarget), "held: no per-target blame either")
+	assert.Equal(t, 1, rxTargetEntries(g))
 	assert.Equal(t, "a", g.fast(false).Name(), "selection is back to the best member")
 
 	// failover still works during the hold, without blame
@@ -1132,13 +1176,16 @@ func TestRXCascadeGuard(t *testing.T) {
 	assert.Equal(t, int32(1), a.dials.Load())
 	time.Sleep(50 * time.Millisecond)
 	assert.Equal(t, 0, rxRealFails(g, a))
+	assert.Equal(t, 1, rxTargetEntries(g), "no blame from the retried connection")
 
 	// after the hold, blame works again; old charges outside the window do not count
 	r.mu.Lock()
 	r.guardUntil = time.Time{}
-	r.charged = map[C.Proxy]time.Time{b: time.Now().Add(-2 * time.Minute), c: time.Now().Add(-2 * time.Minute)}
+	r.charged = map[C.Proxy]time.Time{b: old, c: old}
 	r.mu.Unlock()
-	r.charge(g, a)
+	r.charge(g, a, "t1.com")
+	assert.True(t, rxBlamed(g, a, "t1.com"))
+	r.charge(g, a, "") // a group-wide charge
 	assert.True(t, rxIsSuspect(g, a))
 	assert.Equal(t, 1, rxRealFails(g, a))
 }

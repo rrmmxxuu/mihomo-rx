@@ -32,7 +32,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -43,6 +45,7 @@ import (
 
 	"github.com/metacubex/sing/common"
 	"github.com/metacubex/sing/common/network"
+	"golang.org/x/net/publicsuffix"
 )
 
 const (
@@ -57,6 +60,9 @@ const (
 	rxCascadeMembers         = 3 // distinct members blamed within the window = widespread
 	rxCascadeWindow          = 60 * time.Second
 	rxCascadeHold            = 60 * time.Second
+	rxTargetTTL              = 10 * time.Minute // per-target blame
+	rxMaxTargets             = 4096             // per group, oldest evicted
+	rxEscalateTargets        = 2                // failed targets that blame the member for the group
 )
 
 var errRXNoAlternative = errors.New("no other member")
@@ -107,15 +113,19 @@ func (r *rxURLTest) pruneRealFailsLocked(proxies []C.Proxy, now time.Time) {
 	}
 }
 
-// charge blames p for a failure another member proved: selection leaves p at once
-// (suspect until its next own sample) and its score carries the failure for 10 minutes.
-// Connections still waiting for p's first byte retry now.
+// charge blames p for a failure another member proved for one connection to target.
+// The blame is for that target only: connections to it avoid p for 10 minutes. When p
+// has failed for rxEscalateTargets targets within that time (a broken entry hits a
+// second target within seconds), or target is "" (a UDP listen, no destination
+// involved), p is blamed for the group: selection leaves it at once (suspect until its
+// next own sample) and its score carries a real failure for 10 minutes. Connections
+// still waiting for p's first byte (to target, or all of them for the group) retry now.
 //
-// Cascade guard: when blame would hit rxCascadeMembers distinct members within
-// rxCascadeWindow, the problem is not the members (a cross-border slowdown, the
+// Cascade guard: when blame of either kind would hit rxCascadeMembers distinct members
+// within rxCascadeWindow, the problem is not the members (a cross-border slowdown, the
 // destination network): the blame of that window is taken back and nothing is blamed
 // for rxCascadeHold. Retrying connections through other members goes on meanwhile.
-func (r *rxURLTest) charge(u *URLTest, p C.Proxy) {
+func (r *rxURLTest) charge(u *URLTest, p C.Proxy, target string) {
 	now := time.Now()
 	r.mu.Lock()
 	if now.Before(r.guardUntil) {
@@ -138,25 +148,44 @@ func (r *rxURLTest) charge(u *URLTest, p C.Proxy) {
 			u.Name(), n, int(rxCascadeWindow.Seconds()))
 		return
 	}
-	r.suspect[p] = now
-	if r.committed == p {
-		r.committed = nil
+	group := target == ""
+	targets := 0
+	if !group {
+		r.markTargetLocked(target, p, now)
+		targets = r.failedTargetsLocked(p, now)
+		group = targets >= rxEscalateTargets
 	}
-	fails := r.realFails[p]
-	if n := len(fails); n == 0 || now.Sub(fails[n-1]) >= rxRealFailDedup {
-		fails = append(fails, now)
-		if len(fails) > rxMaxRealFails {
-			fails = append([]time.Time(nil), fails[len(fails)-rxMaxRealFails:]...)
+	if group {
+		r.suspect[p] = now
+		if r.committed == p {
+			r.committed = nil
 		}
-		r.realFails[p] = fails
+		fails := r.realFails[p]
+		if n := len(fails); n == 0 || now.Sub(fails[n-1]) >= rxRealFailDedup {
+			fails = append(fails, now)
+			if len(fails) > rxMaxRealFails {
+				fails = append([]time.Time(nil), fails[len(fails)-rxMaxRealFails:]...)
+			}
+			r.realFails[p] = fails
+		}
 	}
 	r.mu.Unlock()
-	u.fastSingle.Reset()
+	switch {
+	case targets >= rxEscalateTargets:
+		log.Infoln("[rx] %s: %s failed for %d targets: avoiding it for the group", u.Name(), p.Name(), targets)
+	case !group:
+		log.Infoln("[rx] %s: %s failed for %s, avoiding it for that target", u.Name(), p.Name(), target)
+	}
+	if group {
+		u.fastSingle.Reset()
+	}
 
 	r.wmu.Lock()
 	waiting := make([]*rxFailoverConn, 0, len(r.waiting[p]))
 	for c := range r.waiting[p] {
-		waiting = append(waiting, c)
+		if group || c.target == target {
+			waiting = append(waiting, c)
+		}
 	}
 	r.wmu.Unlock()
 	for _, c := range waiting {
@@ -167,9 +196,76 @@ func (r *rxURLTest) charge(u *URLTest, p C.Proxy) {
 	}
 }
 
-// unchargeLocked takes back the blame given since: the real failures from then on and
-// the suspect marks a charge set (marks from a recheck are kept).
+// markTargetLocked records that p failed for target, evicting the stalest target when
+// the store is full.
+func (r *rxURLTest) markTargetLocked(target string, p C.Proxy, now time.Time) {
+	members := r.targetFails[target]
+	if members == nil {
+		if len(r.targetFails) >= rxMaxTargets {
+			var oldest string
+			var oldestAt time.Time
+			for t, m := range r.targetFails {
+				newest := time.Time{}
+				for _, at := range m {
+					if at.After(newest) {
+						newest = at
+					}
+				}
+				if oldest == "" || newest.Before(oldestAt) {
+					oldest, oldestAt = t, newest
+				}
+			}
+			delete(r.targetFails, oldest)
+		}
+		members = map[C.Proxy]time.Time{}
+		r.targetFails[target] = members
+	}
+	members[p] = now
+}
+
+// failedTargetsLocked counts the targets p failed for in the last rxTargetTTL.
+func (r *rxURLTest) failedTargetsLocked(p C.Proxy, now time.Time) int {
+	n := 0
+	for _, members := range r.targetFails {
+		if at, ok := members[p]; ok && now.Sub(at) <= rxTargetTTL {
+			n++
+		}
+	}
+	return n
+}
+
+// targetBadLocked reports whether p failed for target in the last rxTargetTTL.
+func (r *rxURLTest) targetBadLocked(target string, p C.Proxy, now time.Time) bool {
+	at, ok := r.targetFails[target][p]
+	return ok && now.Sub(at) <= rxTargetTTL
+}
+
+func (r *rxURLTest) pruneTargetsLocked(proxies []C.Proxy, now time.Time) {
+	for target, members := range r.targetFails {
+		for p, at := range members {
+			if now.Sub(at) > rxTargetTTL || !rxIsMember(p, proxies) {
+				delete(members, p)
+			}
+		}
+		if len(members) == 0 {
+			delete(r.targetFails, target)
+		}
+	}
+}
+
+// unchargeLocked takes back the blame given since: per-target blame and real failures
+// from then on, and the suspect marks a charge set (marks from a recheck are kept).
 func (r *rxURLTest) unchargeLocked(since time.Time) {
+	for target, members := range r.targetFails {
+		for p, at := range members {
+			if !at.Before(since) {
+				delete(members, p)
+			}
+		}
+		if len(members) == 0 {
+			delete(r.targetFails, target)
+		}
+	}
 	for q, t := range r.charged {
 		if mark, ok := r.suspect[q]; ok && mark.Equal(t) {
 			delete(r.suspect, q)
@@ -219,8 +315,9 @@ func (r *rxURLTest) replyTimeout(p C.Proxy, testUrl string) time.Duration {
 	return t
 }
 
-// pickAlt returns the best alive member other than failed (non-suspects first), or nil.
-func (r *rxURLTest) pickAlt(u *URLTest, failed C.Proxy, udp bool) C.Proxy {
+// pickAlt returns the best alive member other than failed, or nil: preferably one that
+// is neither suspect nor blamed for target, then one that is not suspect, then any.
+func (r *rxURLTest) pickAlt(u *URLTest, failed C.Proxy, udp bool, target string) C.Proxy {
 	var proxies []C.Proxy
 	for _, p := range u.GetProxies(false) {
 		if p == failed || p.Name() == failed.Name() || (udp && !p.SupportUDP()) {
@@ -234,11 +331,102 @@ func (r *rxURLTest) pickAlt(u *URLTest, failed C.Proxy, udp bool) C.Proxy {
 	now := time.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	alt, _ := r.bestLocked(u.testUrl, proxies, func(p C.Proxy) bool { return r.isSuspectLocked(p, u.testUrl, now) })
+	suspect := func(p C.Proxy) bool { return r.isSuspectLocked(p, u.testUrl, now) }
+	alt, _ := r.bestLocked(u.testUrl, proxies, func(p C.Proxy) bool {
+		return suspect(p) || (target != "" && r.targetBadLocked(target, p, now))
+	})
+	if alt == nil {
+		alt, _ = r.bestLocked(u.testUrl, proxies, suspect)
+	}
 	if alt == nil {
 		alt, _ = r.bestLocked(u.testUrl, proxies, nil)
 	}
 	return alt
+}
+
+// rxPick runs after the group's choice in URLTest.DialContext: a member blamed for this
+// connection's target is replaced, for this connection only, by the best other member
+// that is neither suspect nor blamed for it (the group's choice stays). It also records
+// the attempt for recheck.
+func (u *URLTest) rxPick(ctx context.Context, metadata *C.Metadata, proxy C.Proxy) C.Proxy {
+	if alt := u.rxAvoid(ctx, metadata, proxy); alt != nil {
+		proxy = alt
+	}
+	rxRecordAttempt(ctx, u, proxy)
+	return proxy
+}
+
+// rxAvoid returns the member to use instead of proxy for this connection, or nil.
+func (u *URLTest) rxAvoid(ctx context.Context, metadata *C.Metadata, proxy C.Proxy) C.Proxy {
+	if !u.rxFailoverAllowed(ctx, proxy) {
+		return nil
+	}
+	r := u.rx
+	r.mu.Lock()
+	blamed := len(r.targetFails) > 0
+	r.mu.Unlock()
+	if !blamed { // the common case: no key to compute
+		return nil
+	}
+	target := rxTargetKey(metadata)
+	if target == "" {
+		return nil
+	}
+	r.mu.Lock()
+	bad := r.targetBadLocked(target, proxy, time.Now())
+	r.mu.Unlock()
+	if !bad {
+		return nil
+	}
+	alt := r.pickAltStrict(u, proxy, target)
+	if alt != nil {
+		log.Debugln("[rx] %s: avoid %s for %s, using %s", u.Name(), proxy.Name(), target, alt.Name())
+	}
+	return alt
+}
+
+// pickAltStrict is pickAlt's first choice only: alive, not suspect, not blamed for target.
+func (r *rxURLTest) pickAltStrict(u *URLTest, failed C.Proxy, target string) C.Proxy {
+	proxies := u.GetProxies(false)
+	now := time.Now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	alt, _ := r.bestLocked(u.testUrl, proxies, func(p C.Proxy) bool {
+		return p == failed || p.Name() == failed.Name() || r.isSuspectLocked(p, u.testUrl, now) || r.targetBadLocked(target, p, now)
+	})
+	return alt
+}
+
+// rxTargetKey is the destination per-target blame is kept for: the registrable domain
+// of the host (subdomains share it), else the IPv4 /24 or IPv6 /48 of the address.
+func rxTargetKey(m *C.Metadata) string {
+	host := strings.TrimSuffix(strings.ToLower(m.Host), ".")
+	if host != "" {
+		if ip, err := netip.ParseAddr(host); err == nil {
+			return rxPrefixKey(ip)
+		}
+		if d, err := publicsuffix.EffectiveTLDPlusOne(host); err == nil {
+			return d
+		}
+		return host
+	}
+	if m.DstIP.IsValid() {
+		return rxPrefixKey(m.DstIP)
+	}
+	return ""
+}
+
+func rxPrefixKey(ip netip.Addr) string {
+	ip = ip.Unmap().WithZone("")
+	bits := 48
+	if ip.Is4() {
+		bits = 24
+	}
+	prefix, err := ip.Prefix(bits)
+	if err != nil {
+		return ip.String()
+	}
+	return prefix.String()
 }
 
 // rxFailoverAllowed: not for health checks (they measure the member itself, and recheck
@@ -345,7 +533,7 @@ func (u *URLTest) rxFailoverDial(ctx context.Context, metadata *C.Metadata, prox
 		}
 		return c, err
 	}
-	alt := u.rx.pickAlt(u, proxy, false)
+	alt := u.rx.pickAlt(u, proxy, false, rxTargetKey(metadata))
 	if alt == nil {
 		if isSlow {
 			return u.rxLateDial(ctx, metadata, proxy, slow)
@@ -472,7 +660,7 @@ func (u *URLTest) rxFailoverListen(ctx context.Context, metadata *C.Metadata, pr
 	if err == nil || ctx.Err() != nil || !u.rxFailoverAllowed(ctx, proxy) {
 		return pc, err
 	}
-	alt := u.rx.pickAlt(u, proxy, true)
+	alt := u.rx.pickAlt(u, proxy, true, "")
 	if alt == nil {
 		return pc, err
 	}
@@ -487,7 +675,7 @@ func (u *URLTest) rxFailoverListen(ctx context.Context, metadata *C.Metadata, pr
 	}
 	apc.AppendToChains(u)
 	log.Infoln("[rx] %s: %s %s (%s), retried via %s: ok", u.Name(), proxy.Name(), reason, metadata.RemoteAddress(), alt.Name())
-	u.rx.charge(u, proxy)
+	u.rx.charge(u, proxy, "") // a listen does not reach the destination: blame for the group
 	return apc, nil
 }
 
@@ -553,6 +741,7 @@ type rxFailoverConn struct {
 	u       *URLTest
 	primary C.Proxy
 	meta    C.Metadata    // copy of the dial metadata, for the retry
+	target  string        // rxTargetKey of meta
 	timeout time.Duration // T of primary
 
 	mu        sync.Mutex
@@ -585,6 +774,7 @@ func newRXFailoverConn(ctx context.Context, u *URLTest, primary C.Proxy, metadat
 		u:         u,
 		primary:   primary,
 		meta:      *metadata,
+		target:    rxTargetKey(metadata),
 		timeout:   u.rx.replyTimeout(primary, u.testUrl),
 		base:      rxDetached{ctx},
 		conn:      conn,
@@ -710,7 +900,7 @@ func (c *rxFailoverConn) finishSwitchLocked(sw *rxSwitch) {
 // runSwitch dials the other member and replays data, then races both connections.
 func (c *rxFailoverConn) runSwitch(ctx context.Context, sw *rxSwitch, data []byte) {
 	defer sw.cancel()
-	alt := c.u.rx.pickAlt(c.u, c.primary, false)
+	alt := c.u.rx.pickAlt(c.u, c.primary, false, c.target)
 	var nc C.Conn
 	err := errRXNoAlternative
 	if alt != nil {
@@ -807,7 +997,7 @@ func (c *rxFailoverConn) raceRead(rc *rxRace) {
 		_ = old.Close()
 		if inTime {
 			log.Infoln("[rx] %s: %s %s (%s), retried via %s: ok", c.u.Name(), c.primary.Name(), reason, c.dest(), rc.alt.Name())
-			c.u.rx.charge(c.u, c.primary)
+			c.u.rx.charge(c.u, c.primary, c.target)
 		} else {
 			log.Infoln("[rx] %s: %s %s (%s), %s answered late: slow destination, no penalty",
 				c.u.Name(), c.primary.Name(), reason, c.dest(), rc.alt.Name())
@@ -863,7 +1053,7 @@ func (c *rxFailoverConn) gotData(gen uint32) bool {
 		c.mu.Unlock()
 		if inTime {
 			log.Infoln("[rx] %s: %s %s (%s), retried via %s: ok", c.u.Name(), c.primary.Name(), reason, c.dest(), alt.Name())
-			c.u.rx.charge(c.u, c.primary)
+			c.u.rx.charge(c.u, c.primary, c.target)
 		} else {
 			log.Infoln("[rx] %s: %s %s (%s), %s slow too (%dms): no penalty",
 				c.u.Name(), c.primary.Name(), reason, c.dest(), alt.Name(), time.Since(c.altSince).Milliseconds())

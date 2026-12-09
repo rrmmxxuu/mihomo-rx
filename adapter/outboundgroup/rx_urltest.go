@@ -48,10 +48,11 @@ type rxURLTest struct {
 	suspect     map[C.Proxy]time.Time // member -> when a group test through it failed
 	committed   C.Proxy               // member a successful recheck went through
 	committedAt time.Time
-	pinned      C.Proxy                 // member the last selection returned because of a pin
-	realFails   map[C.Proxy][]time.Time // member -> charged real-traffic failures, oldest first
-	charged     map[C.Proxy]time.Time   // member -> its last blame, for the cascade guard
-	guardUntil  time.Time               // no blame before this: widespread problem
+	pinned      C.Proxy                          // member the last selection returned because of a pin
+	realFails   map[C.Proxy][]time.Time          // member -> charged real-traffic failures, oldest first
+	charged     map[C.Proxy]time.Time            // member -> its last blame, for the cascade guard
+	targetFails map[string]map[C.Proxy]time.Time // target -> member -> its last failure there
+	guardUntil  time.Time                        // no blame before this: widespread problem
 
 	// wmu guards waiting: connections whose first member has not answered yet. Lock
 	// order: rxFailoverConn.mu, then wmu; mu and wmu are never held together.
@@ -90,6 +91,7 @@ func newRXURLTest(opt URLTestOption, testTimeoutMs int) *rxURLTest {
 		suspect:         map[C.Proxy]time.Time{},
 		realFails:       map[C.Proxy][]time.Time{},
 		charged:         map[C.Proxy]time.Time{},
+		targetFails:     map[string]map[C.Proxy]time.Time{},
 		waiting:         map[C.Proxy]map[*rxFailoverConn]struct{}{},
 	}
 }
@@ -228,6 +230,7 @@ func (r *rxURLTest) sweepLocked(proxies []C.Proxy, now time.Time) {
 		r.committed = nil
 	}
 	r.pruneRealFailsLocked(proxies, now)
+	r.pruneTargetsLocked(proxies, now)
 	for p, t := range r.charged {
 		if now.Sub(t) > rxCascadeWindow || !rxIsMember(p, proxies) {
 			delete(r.charged, p)

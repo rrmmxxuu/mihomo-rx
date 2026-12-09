@@ -187,6 +187,37 @@ func TestRXPerTargetEscalation(t *testing.T) {
 	assert.False(t, stale, "the sweep drops expired blame")
 }
 
+// Bare-IP targets (one app's servers often span several /24s) escalate at three targets,
+// domains at two; a domain and an IP prefix together are still two.
+func TestRXPerTargetEscalationIP(t *testing.T) {
+	a := rxFoNodeOf("a", rxRefuse, 100)
+	b := rxFoNodeOf("b", rxRefuse, 200)
+	g := rxFoGroup(t, rxFoOpt, a, b)
+	require.Equal(t, "a", g.fast(false).Name())
+	r := g.rx
+
+	r.charge(g, a, "52.199.11.0/24")
+	r.charge(g, a, "13.251.102.0/24")
+	assert.False(t, rxIsSuspect(g, a), "two IP prefixes do not escalate")
+	assert.True(t, rxBlamed(g, a, "13.251.102.0/24"))
+	assert.Equal(t, "a", g.fast(false).Name())
+
+	r.charge(g, a, "2001:db8:1::/48")
+	assert.True(t, rxIsSuspect(g, a), "the third does")
+	assert.Equal(t, 1, rxRealFails(g, a))
+	assert.Equal(t, "b", g.fast(false).Name())
+
+	c := rxFoNodeOf("c", rxRefuse, 100)
+	d := rxFoNodeOf("d", rxRefuse, 200)
+	g2 := rxFoGroup(t, rxFoOpt, c, d)
+	require.Equal(t, "c", g2.fast(false).Name())
+	g2.rx.charge(g2, c, "example.com")
+	g2.rx.charge(g2, c, "47.129.123.0/24")
+	assert.False(t, rxIsSuspect(g2, c), "a domain and an IP prefix are two targets, below three")
+	g2.rx.charge(g2, c, "example.org")
+	assert.True(t, rxIsSuspect(g2, c), "two domains escalate")
+}
+
 // A proof against a member releases the connections waiting on it for the same target;
 // escalation releases all of them.
 func TestRXPerTargetWaiters(t *testing.T) {

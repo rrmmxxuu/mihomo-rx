@@ -202,6 +202,7 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 
 	unifiedDelay := UnifiedDelay.Load()
 
+	ctx = p.rxTrace(ctx) // mihomo-rx
 	addr, err := urlToMetadata(url)
 	if err != nil {
 		return

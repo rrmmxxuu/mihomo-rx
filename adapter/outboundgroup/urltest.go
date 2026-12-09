@@ -61,6 +61,7 @@ func (u *URLTest) ForceSet(name string) {
 // DialContext implements C.ProxyAdapter
 func (u *URLTest) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Conn, err error) {
 	proxy := u.fast(true)
+	rxRecordAttempt(ctx, u, proxy) // mihomo-rx
 	c, err = proxy.DialContext(ctx, metadata)
 	if err == nil {
 		c.AppendToChains(u)
@@ -121,8 +122,7 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 		}
 
 		if u.rx != nil { // mihomo-rx
-			u.fastNode = u.rx.selectFast(u.testUrl, u.tolerance, proxies, u.fastNode)
-			return u.fastNode, nil
+			return u.rx.selectFast(u, proxies), nil
 		}
 
 		fast := proxies[0]

@@ -5,20 +5,20 @@ package outboundgroup
 // score-window: score a node by the median of its successful delays in the last N
 //               samples plus fail-penalty per failed sample, instead of its last delay.
 // recheck:      when the group itself fails a URL test (e.g. a fallback above it tests
-//               it), retest once through another node before the failure is recorded,
-//               and keep the failed node out of the selection until it has a new sample.
+//               it), probe once through the best other node before the failure is
+//               recorded. On success that node becomes the group's node (fresh samples
+//               only can displace it); the failed node stays out until it has a new
+//               sample of its own.
 //
 // All of it is off unless one of the options is set; upstream cores ignore the options.
 
 import (
 	"context"
 	"errors"
-	"math"
 	"sort"
 	"sync"
 	"time"
 
-	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 )
@@ -26,20 +26,24 @@ import (
 const (
 	rxMaxScoreWindow     = 10 // upstream keeps 10 delay samples per test URL
 	rxDefaultFailPenalty = 1000
-	rxSuspectMaxAge      = 5 * time.Minute
-	rxNoScore            = int64(math.MaxInt64 / 4) // no successful sample; stays far from overflow when tolerance is added
+	rxMaxFailPenalty     = 60000
+	rxStateMaxAge        = 5 * time.Minute // suspect / committed state without new samples
+	rxNoScore            = int64(1) << 40  // no successful sample in the window
 )
 
-type rxRecheckKey struct{}
-
 type rxURLTest struct {
-	scoreWindow    int
-	failPenalty    int64
-	recheck        bool
-	recheckTimeout time.Duration
+	scoreWindow int
+	failPenalty int64
+	recheck     bool
+	timeout     time.Duration // recheck budget when the caller has no deadline
 
-	mu      sync.Mutex
-	suspect map[string]time.Time // node name -> when a group test through it failed
+	// mu serialises selectFast (and so the rx writes of URLTest.fastNode, which a
+	// fastSingle.Reset during a running selection could otherwise make concurrent) and
+	// guards the state below.
+	mu          sync.Mutex
+	suspect     map[C.Proxy]time.Time // member -> when a group test through it failed
+	committed   C.Proxy               // member a successful recheck went through
+	committedAt time.Time
 }
 
 func newRXURLTest(opt URLTestOption, testTimeoutMs int) *rxURLTest {
@@ -57,24 +61,43 @@ func newRXURLTest(opt URLTestOption, testTimeoutMs int) *rxURLTest {
 	if penalty <= 0 {
 		penalty = rxDefaultFailPenalty
 	}
+	if penalty > rxMaxFailPenalty {
+		penalty = rxMaxFailPenalty
+	}
 	if testTimeoutMs <= 0 {
 		testTimeoutMs = 5000
 	}
 	return &rxURLTest{
-		scoreWindow:    window,
-		failPenalty:    int64(penalty),
-		recheck:        opt.Recheck,
-		recheckTimeout: time.Duration(testTimeoutMs) * time.Millisecond,
-		suspect:        map[string]time.Time{},
+		scoreWindow: window,
+		failPenalty: int64(penalty),
+		recheck:     opt.Recheck,
+		timeout:     time.Duration(testTimeoutMs) * time.Millisecond,
+		suspect:     map[C.Proxy]time.Time{},
 	}
 }
 
-// history returns the node's samples for testUrl, oldest first.
+func rxRecordAttempt(ctx context.Context, u *URLTest, member C.Proxy) {
+	if u.rx == nil || !u.rx.recheck {
+		return
+	}
+	if t := C.URLTestTraceFrom(ctx); t != nil {
+		t.Record(u, member)
+	}
+}
+
+// rxHistory returns the node's samples for testUrl, oldest first.
 func rxHistory(p C.Proxy, testUrl string) []C.DelayHistory {
 	if state, ok := p.ExtraDelayHistories()[testUrl]; ok {
 		return state.History
 	}
 	return nil
+}
+
+func rxLastSample(p C.Proxy, testUrl string) time.Time {
+	if hist := rxHistory(p, testUrl); len(hist) > 0 {
+		return hist[len(hist)-1].Time
+	}
+	return time.Time{}
 }
 
 // score is lower-is-better. Without a score window it is the upstream last delay.
@@ -104,45 +127,41 @@ func (r *rxURLTest) score(p C.Proxy, testUrl string) int64 {
 	if n%2 == 0 {
 		median = (delays[n/2-1] + delays[n/2]) / 2
 	}
-	return median + fails*r.failPenalty
+	return median + fails*r.failPenalty // <= 65535 + 10*60000
 }
 
-func (r *rxURLTest) markSuspect(name string) {
-	r.mu.Lock()
-	r.suspect[name] = time.Now()
-	r.mu.Unlock()
+// missing reports a score that carries no delay information.
+func (r *rxURLTest) missing(score int64) bool {
+	if r.scoreWindow <= 0 {
+		return score >= 0xffff
+	}
+	return score >= rxNoScore
 }
 
-// isSuspect reports whether a group test failed through the node and the node has had
-// no own sample for testUrl since then.
-func (r *rxURLTest) isSuspect(p C.Proxy, testUrl string, now time.Time) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	marked, ok := r.suspect[p.Name()]
+// isSuspectLocked reports whether a group test failed through the node and the node has
+// had no own sample for testUrl since then.
+func (r *rxURLTest) isSuspectLocked(p C.Proxy, testUrl string, now time.Time) bool {
+	marked, ok := r.suspect[p]
 	if !ok {
 		return false
 	}
-	if now.Sub(marked) > rxSuspectMaxAge {
-		delete(r.suspect, p.Name())
-		return false
-	}
-	if hist := rxHistory(p, testUrl); len(hist) > 0 && hist[len(hist)-1].Time.After(marked) {
-		delete(r.suspect, p.Name())
+	if now.Sub(marked) > rxStateMaxAge || rxLastSample(p, testUrl).After(marked) {
+		delete(r.suspect, p)
 		return false
 	}
 	return true
 }
 
-// best returns the alive node with the lowest score, first in member order on a tie,
-// skipping the excluded name and, when skipSuspect, the suspects.
-func (r *rxURLTest) best(testUrl string, proxies []C.Proxy, exclude string, skipSuspect bool, now time.Time) (C.Proxy, int64) {
+// bestLocked returns the alive node with the lowest score, first in member order on a
+// tie, skipping exclude and, when skipSuspect, the suspects.
+func (r *rxURLTest) bestLocked(testUrl string, proxies []C.Proxy, exclude C.Proxy, skipSuspect bool, now time.Time) (C.Proxy, int64) {
 	var best C.Proxy
-	bestScore := int64(math.MaxInt64)
+	var bestScore int64
 	for _, p := range proxies {
-		if p.Name() == exclude || !p.AliveForTestUrl(testUrl) {
+		if p == exclude || !p.AliveForTestUrl(testUrl) {
 			continue
 		}
-		if skipSuspect && r.isSuspect(p, testUrl, now) {
+		if skipSuspect && r.isSuspectLocked(p, testUrl, now) {
 			continue
 		}
 		if s := r.score(p, testUrl); best == nil || s < bestScore {
@@ -152,39 +171,83 @@ func (r *rxURLTest) best(testUrl string, proxies []C.Proxy, exclude string, skip
 	return best, bestScore
 }
 
-// selectFast replaces the upstream url-test choice:
+// selectFast replaces the upstream url-test choice and stores it in u.fastNode:
 //   - the current node is left at once when it is gone, dead or suspect;
-//   - otherwise it is kept unless the best node scores better by more than tolerance.
-func (r *rxURLTest) selectFast(testUrl string, tolerance uint16, proxies []C.Proxy, current C.Proxy) C.Proxy {
+//   - otherwise it is kept unless the best node scores better by more than tolerance;
+//   - a node committed by a successful recheck is displaced only by a node with a
+//     sample newer than the recheck;
+//   - with no usable score anywhere it behaves like upstream (keep an alive current
+//     node, else the first member).
+func (r *rxURLTest) selectFast(u *URLTest, proxies []C.Proxy) C.Proxy {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	now := time.Now()
-	best, bestScore := r.best(testUrl, proxies, "", true, now)
-	if best == nil { // only suspects are alive: a suspect beats a dead node
-		best, bestScore = r.best(testUrl, proxies, "", false, now)
-	}
-	if best == nil { // all dead: upstream falls back to the first member
-		return proxies[0]
+	testUrl := u.testUrl
+
+	find := func(p C.Proxy) C.Proxy {
+		if p == nil {
+			return nil
+		}
+		for _, q := range proxies {
+			if q == p {
+				return q
+			}
+		}
+		for _, q := range proxies { // a provider update replaces the member objects
+			if q.Name() == p.Name() {
+				return q
+			}
+		}
+		return nil
 	}
 
-	if current != nil {
-		for _, p := range proxies {
-			if p.Name() != current.Name() {
-				continue
-			}
-			if p.AliveForTestUrl(testUrl) && !r.isSuspect(p, testUrl, now) &&
-				r.score(p, testUrl) <= bestScore+int64(tolerance) {
-				return p
-			}
-			break
+	current := find(u.fastNode)
+	committed := false
+	if r.committed != nil {
+		if c := find(r.committed); c != nil && now.Sub(r.committedAt) <= rxStateMaxAge {
+			current, committed = c, true
+		} else {
+			r.committed = nil
 		}
 	}
-	return best
+	currentOK := current != nil && current.AliveForTestUrl(testUrl) && !r.isSuspectLocked(current, testUrl, now)
+
+	best, bestScore := r.bestLocked(testUrl, proxies, nil, true, now)
+	if best == nil { // only suspects are alive: a suspect beats a dead node
+		best, bestScore = r.bestLocked(testUrl, proxies, nil, false, now)
+	}
+
+	var res C.Proxy
+	switch {
+	case best == nil: // all dead: upstream falls back to the first member
+		res = proxies[0]
+	case r.missing(bestScore):
+		if currentOK {
+			res = current
+		} else {
+			res = proxies[0]
+		}
+	case currentOK && r.score(current, testUrl) <= bestScore+int64(u.tolerance):
+		res = current
+	case currentOK && committed && !rxLastSample(best, testUrl).After(r.committedAt):
+		res = current
+	default:
+		res = best
+	}
+
+	if r.committed != nil && res != current {
+		r.committed = nil
+	}
+	u.fastNode = res
+	return res
 }
 
-// recheckContext gives the retest its own time budget: the failed first test may have
-// used up the caller's deadline. A caller cancellation still stops it. (go1.20: no
-// context.WithoutCancel / AfterFunc.)
-func recheckContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), rxRecheckKey{}, true), timeout)
+// recheckContext gives the retest its own time budget, since the failed first test may
+// have used up the caller's deadline; a caller cancellation still stops it. Once the
+// caller's deadline has passed its later cancellation cannot be observed (go1.20), so a
+// retest outlives a shutdown by at most one budget.
+func recheckContext(parent context.Context, budget time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	go func() {
 		select {
 		case <-parent.Done():
@@ -197,34 +260,50 @@ func recheckContext(parent context.Context, timeout time.Duration) (context.Cont
 	return ctx, cancel
 }
 
-// RecheckURLTest implements C.URLTestRechecker: called by Proxy.URLTest after a failed
-// test through this group.
-func (u *URLTest) RecheckURLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (uint16, bool) {
+// RecheckURLTest implements C.URLTestRechecker.
+func (u *URLTest) RecheckURLTest(ctx context.Context, trace *C.URLTestTrace, probe C.URLTestProbe) (uint16, bool) {
 	r := u.rx
-	if r == nil || !r.recheck || u.selected != "" {
+	if r == nil || !r.recheck || errors.Is(ctx.Err(), context.Canceled) {
 		return 0, false
 	}
-	if ctx.Value(rxRecheckKey{}) != nil || errors.Is(ctx.Err(), context.Canceled) {
-		return 0, false // no nested recheck; the caller is shutting down
+	failed := trace.Attempt(u)
+	if failed == nil {
+		return 0, false // the test failed before this group picked a member
+	}
+	if failed.Name() == u.selected {
+		return 0, false // a pinned member keeps upstream pin semantics
 	}
 
-	failed := u.fast(false)
-	r.markSuspect(failed.Name())
+	now := time.Now()
+	r.mu.Lock()
+	r.suspect[failed] = now
+	if r.committed == failed {
+		r.committed = nil
+	}
+	next, _ := r.bestLocked(u.testUrl, u.GetProxies(false), failed, true, now)
+	r.mu.Unlock()
 	defer u.fastSingle.Reset() // real traffic leaves the suspect at once
 
-	next, _ := r.best(u.testUrl, u.GetProxies(false), failed.Name(), true, time.Now())
 	if next == nil {
 		log.Debugln("[rx] %s: test through %s failed, no other node to recheck", u.Name(), failed.Name())
 		return 0, false
 	}
 
-	rctx, cancel := recheckContext(ctx, r.recheckTimeout)
+	budget := r.timeout
+	if deadline, ok := ctx.Deadline(); ok && deadline.After(trace.Start) {
+		budget = deadline.Sub(trace.Start) // the caller's own test timeout
+	}
+	rctx, cancel := recheckContext(ctx, budget)
 	defer cancel()
-	delay, err := next.URLTest(rctx, url, expectedStatus)
-	if err != nil || !next.AliveForTestUrl(url) {
+	delay, ok := probe(rctx, next)
+	if !ok {
 		log.Debugln("[rx] %s: test through %s failed, recheck through %s failed too", u.Name(), failed.Name(), next.Name())
 		return 0, false
 	}
+
+	r.mu.Lock()
+	r.committed, r.committedAt = next, time.Now()
+	r.mu.Unlock()
 	log.Infoln("[rx] %s: test through %s failed, recheck through %s ok (%d ms)", u.Name(), failed.Name(), next.Name(), delay)
 	return delay, true
 }

@@ -220,6 +220,49 @@ func TestRXAllDeadFallsBackToFirst(t *testing.T) {
 	assert.Equal(t, "a", g.fast(false).Name())
 }
 
+// rxProbe is the fake C.URLTestProbe: it uses the node's testDelay/block and, like the
+// real probe, records nothing in the node's history.
+func rxProbe(ctx context.Context, p C.Proxy) (uint16, bool) {
+	n := p.(*rxFakeProxy)
+	n.mu.Lock()
+	n.tests++
+	n.testCtx = ctx
+	block, delay := n.block, n.testDelay
+	n.mu.Unlock()
+	if block {
+		<-ctx.Done()
+		return 0, false
+	}
+	return delay, delay != 0
+}
+
+// rxRecheck runs the hook as Proxy.URLTest would after a test through attempted failed.
+func rxRecheck(g *URLTest, ctx context.Context, attempted C.Proxy) (uint16, bool) {
+	ctx, trace := C.WithURLTestTrace(ctx)
+	if attempted != nil {
+		trace.Record(g, attempted)
+	}
+	return g.RecheckURLTest(ctx, trace, rxProbe)
+}
+
+func TestRXFailPenaltyIsBounded(t *testing.T) {
+	r := newRXURLTest(URLTestOption{ScoreWindow: 10, FailPenalty: 1 << 62}, 0)
+	assert.Equal(t, int64(rxMaxFailPenalty), r.failPenalty)
+	assert.Greater(t, r.score(rxNode("p", 0, 10), rxTestURL), r.score(rxNode("q", 10), rxTestURL))
+}
+
+// A node that is alive but has no sample for the group URL carries no score: like
+// upstream, it does not displace the first member.
+func TestRXMissingScoresBehaveLikeUpstream(t *testing.T) {
+	for _, opt := range []URLTestOption{{Recheck: true}, {ScoreWindow: 10}} {
+		a := rxNode("a", 0)
+		b := &rxFakeProxy{name: "b", alive: true} // globally alive, untested at the URL
+		up := rxGroup(t, URLTestOption{}, a, b)
+		g := rxGroup(t, opt, a, b)
+		assert.Equal(t, up.fast(false).Name(), g.fast(false).Name(), "%+v", opt)
+	}
+}
+
 func TestRXRecheckSucceedsThroughAnotherNode(t *testing.T) {
 	a := rxNode("a", 50, 50, 50)
 	b := rxNode("b", 90, 90, 90)
@@ -227,24 +270,79 @@ func TestRXRecheckSucceedsThroughAnotherNode(t *testing.T) {
 	g := rxGroup(t, URLTestOption{Tolerance: 50, ScoreWindow: 10, Recheck: true}, a, b)
 	require.Equal(t, "a", g.fast(false).Name())
 
-	delay, ok := g.RecheckURLTest(context.Background(), rxTestURL, nil)
+	delay, ok := rxRecheck(g, context.Background(), a)
 	assert.True(t, ok)
 	assert.Equal(t, uint16(95), delay)
 	assert.Equal(t, 1, b.tests)
 	assert.Equal(t, 0, a.tests)
+	assert.Len(t, b.copyHistory(), 3, "the probe must not write the node's history")
 	// real traffic follows: a stays out until it has a new sample of its own
 	assert.Equal(t, "b", g.fast(false).Name())
 	a.add(45)
 	g.fastSingle.Reset()
-	// a is back: median 50 vs b's 90, within tolerance 50, so b stays
+	// a is back with a fresh sample, but within tolerance of b: b stays
 	assert.Equal(t, "b", g.fast(false).Name())
+}
+
+// Codex finding: A=10, B=20, C=30; A fails, B passes the recheck. Traffic must stay on the
+// verified B, not move to C on C's older sample.
+func TestRXRecheckCommitsTheVerifiedNode(t *testing.T) {
+	a, b, c := rxNode("a", 10), rxNode("b", 20), rxNode("c", 30)
+	b.testDelay = 100
+	g := rxGroup(t, URLTestOption{Recheck: true}, a, b, c) // tolerance 0
+	require.Equal(t, "a", g.fast(false).Name())
+	_, ok := rxRecheck(g, context.Background(), a)
+	require.True(t, ok)
+	b.add(100) // the provider then measures b slower than c's old sample
+	g.fastSingle.Reset()
+	assert.Equal(t, "b", g.fast(false).Name())
+
+	// a fresh, better sample of c displaces the committed node
+	time.Sleep(2 * time.Millisecond)
+	c.add(25)
+	g.fastSingle.Reset()
+	assert.Equal(t, "c", g.fast(false).Name())
+}
+
+// Codex finding: the member that failed is the one the test dialed, not whatever fast()
+// returns by the time the hook runs.
+func TestRXRecheckMarksTheAttemptedMember(t *testing.T) {
+	a, b := rxNode("a", 10), rxNode("b", 20)
+	b.testDelay = 20
+	g := rxGroup(t, URLTestOption{Recheck: true}, a, b)
+	a.add(0) // the provider marks a dead meanwhile; fast() would now return b
+	g.fastSingle.Reset()
+	require.Equal(t, "b", g.fast(false).Name())
+
+	_, ok := rxRecheck(g, context.Background(), a)
+	assert.True(t, ok)
+	assert.Equal(t, 1, b.tests)
+	assert.Equal(t, "b", g.fast(false).Name())
+	g.rx.mu.Lock()
+	_, bSuspect := g.rx.suspect[b]
+	_, aSuspect := g.rx.suspect[a]
+	g.rx.mu.Unlock()
+	assert.False(t, bSuspect)
+	assert.True(t, aSuspect)
+}
+
+func TestRXRecheckSkipsWithoutAnAttempt(t *testing.T) {
+	a, b := rxNode("a", 10), rxNode("b", 20)
+	b.testDelay = 20
+	g := rxGroup(t, URLTestOption{Recheck: true}, a, b)
+	_, ok := rxRecheck(g, context.Background(), nil) // e.g. a malformed URL
+	assert.False(t, ok)
+	assert.Equal(t, 0, b.tests)
+	g.rx.mu.Lock()
+	assert.Empty(t, g.rx.suspect)
+	g.rx.mu.Unlock()
 }
 
 func TestRXRecheckFailsWhenEveryNodeFails(t *testing.T) {
 	a := rxNode("a", 50)
 	b := rxNode("b", 90) // testDelay 0: fails
 	g := rxGroup(t, URLTestOption{Recheck: true}, a, b)
-	_, ok := g.RecheckURLTest(context.Background(), rxTestURL, nil)
+	_, ok := rxRecheck(g, context.Background(), a)
 	assert.False(t, ok)
 	assert.Equal(t, 1, b.tests)
 
@@ -252,58 +350,102 @@ func TestRXRecheckFailsWhenEveryNodeFails(t *testing.T) {
 	c := rxNode("c", 50)
 	d := rxNode("d", 0)
 	g = rxGroup(t, URLTestOption{Recheck: true}, c, d)
-	_, ok = g.RecheckURLTest(context.Background(), rxTestURL, nil)
+	_, ok = rxRecheck(g, context.Background(), c)
 	assert.False(t, ok)
 	assert.Equal(t, 0, d.tests)
 }
 
-func TestRXRecheckSkipsWhenDisabledPinnedOrNested(t *testing.T) {
+func TestRXRecheckPinRules(t *testing.T) {
 	a, b := rxNode("a", 50), rxNode("b", 90)
 	b.testDelay = 90
 
 	g := rxGroup(t, URLTestOption{ScoreWindow: 10}, a, b) // recheck off
-	_, ok := g.RecheckURLTest(context.Background(), rxTestURL, nil)
+	_, ok := rxRecheck(g, context.Background(), a)
 	assert.False(t, ok)
 
+	// the pinned member failed: keep upstream pin semantics
 	g = rxGroup(t, URLTestOption{Recheck: true}, a, b)
 	require.NoError(t, g.Set("a"))
-	_, ok = g.RecheckURLTest(context.Background(), rxTestURL, nil)
+	_, ok = rxRecheck(g, context.Background(), a)
 	assert.False(t, ok)
+	assert.Equal(t, 0, b.tests)
 
+	// a stale pin to a member that is gone does not disable recheck
 	g = rxGroup(t, URLTestOption{Recheck: true}, a, b)
-	nested := context.WithValue(context.Background(), rxRecheckKey{}, true)
-	_, ok = g.RecheckURLTest(nested, rxTestURL, nil)
-	assert.False(t, ok)
+	g.selected = "ghost"
+	_, ok = rxRecheck(g, context.Background(), a)
+	assert.True(t, ok)
 
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, ok = g.RecheckURLTest(canceled, rxTestURL, nil)
+	g = rxGroup(t, URLTestOption{Recheck: true}, a, b)
+	_, ok = rxRecheck(g, canceled, a)
 	assert.False(t, ok)
-	assert.Equal(t, 0, b.tests)
 }
 
-func TestRXRecheckHasItsOwnBudgetButFollowsCancel(t *testing.T) {
+func TestRXRecheckBudget(t *testing.T) {
 	a, b := rxNode("a", 50), rxNode("b", 90)
 	b.block = true
 	g := rxGroup(t, URLTestOption{Recheck: true}, a, b) // TestTimeout 200 ms
 
-	// an expired caller deadline does not cut the recheck short
-	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	// the budget is the caller's own timeout, measured from the start of its test
+	parent, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
 	defer cancel()
+	ctx, trace := C.WithURLTestTrace(parent)
+	trace.Record(g, a)
+	<-parent.Done() // the first attempt used the whole deadline
 	start := time.Now()
-	_, ok := g.RecheckURLTest(expired, rxTestURL, nil)
+	_, ok := g.RecheckURLTest(ctx, trace, rxProbe)
+	assert.False(t, ok)
+	took := time.Since(start)
+	assert.GreaterOrEqual(t, took, 60*time.Millisecond)
+	assert.Less(t, took, 180*time.Millisecond)
+
+	// without a caller deadline the group's own timeout applies
+	a2, b2 := rxNode("a", 50), rxNode("b", 90)
+	b2.block = true
+	g2 := rxGroup(t, URLTestOption{Recheck: true}, a2, b2)
+	start = time.Now()
+	_, ok = rxRecheck(g2, context.Background(), a2)
 	assert.False(t, ok)
 	assert.GreaterOrEqual(t, time.Since(start), 150*time.Millisecond)
 
 	// a caller cancellation stops it
-	b.block = true
-	parent, cancelParent := context.WithCancel(context.Background())
-	go func() { time.Sleep(20 * time.Millisecond); cancelParent() }()
+	a3, b3 := rxNode("a", 50), rxNode("b", 90)
+	b3.block = true
+	g3 := rxGroup(t, URLTestOption{Recheck: true}, a3, b3)
+	cctx, ccancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(20 * time.Millisecond); ccancel() }()
 	start = time.Now()
-	a.add(50) // clear a's suspect state so it is the one tested through again
-	b.add(90) // revive b so it is the recheck candidate
-	g.fastSingle.Reset()
-	_, ok = g.RecheckURLTest(parent, rxTestURL, nil)
+	_, ok = rxRecheck(g3, cctx, a3)
 	assert.False(t, ok)
 	assert.Less(t, time.Since(start), 150*time.Millisecond)
+}
+
+// Selection and recheck running at once must not race (run with -race).
+func TestRXConcurrentSelectionAndRecheck(t *testing.T) {
+	nodes := []*rxFakeProxy{rxNode("a", 10), rxNode("b", 20), rxNode("c", 30)}
+	for _, n := range nodes {
+		n.testDelay = 40
+	}
+	g := rxGroup(t, URLTestOption{Recheck: true, ScoreWindow: 10}, nodes...)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for k := 0; k < 200; k++ {
+				g.fastSingle.Reset()
+				_ = g.fast(true)
+			}
+		}()
+		go func(i int) {
+			defer wg.Done()
+			for k := 0; k < 50; k++ {
+				_, _ = rxRecheck(g, context.Background(), nodes[(i+k)%3])
+				nodes[k%3].add(uint16(10 + k%7))
+			}
+		}(i)
+	}
+	wg.Wait()
 }

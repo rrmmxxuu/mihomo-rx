@@ -9,6 +9,7 @@ package outboundgroup
 //               recorded. On success that node becomes the group's node (fresh samples
 //               only can displace it); the failed node stays out until it has a new
 //               sample of its own.
+// failover:     per-connection failover inside the group, see rx_failover.go.
 //
 // All of it is off unless one of the options is set; upstream cores ignore the options.
 
@@ -33,10 +34,12 @@ const (
 )
 
 type rxURLTest struct {
-	scoreWindow int
-	failPenalty int64
-	recheck     bool
-	timeout     time.Duration // recheck budget when the caller has no deadline
+	scoreWindow     int
+	failPenalty     int64
+	recheck         bool
+	timeout         time.Duration // recheck budget when the caller has no deadline
+	failover        bool
+	failoverTimeout time.Duration // cap of the per-connection reply timeout
 
 	// mu serialises selectFast (and so the rx writes of URLTest.fastNode, which a
 	// fastSingle.Reset during a running selection could otherwise make concurrent) and
@@ -45,6 +48,13 @@ type rxURLTest struct {
 	suspect     map[C.Proxy]time.Time // member -> when a group test through it failed
 	committed   C.Proxy               // member a successful recheck went through
 	committedAt time.Time
+	pinned      C.Proxy                 // member the last selection returned because of a pin
+	realFails   map[C.Proxy][]time.Time // member -> charged real-traffic failures, oldest first
+
+	// wmu guards waiting: connections whose first member has not answered yet. Lock
+	// order: rxFailoverConn.mu, then wmu; mu and wmu are never held together.
+	wmu     sync.Mutex
+	waiting map[C.Proxy]map[*rxFailoverConn]struct{}
 }
 
 func newRXURLTest(opt URLTestOption, testTimeoutMs int) *rxURLTest {
@@ -55,7 +65,7 @@ func newRXURLTest(opt URLTestOption, testTimeoutMs int) *rxURLTest {
 	if window > rxMaxScoreWindow {
 		window = rxMaxScoreWindow
 	}
-	if window == 0 && !opt.Recheck {
+	if window == 0 && !opt.Recheck && !opt.Failover {
 		return nil
 	}
 	penalty := opt.FailPenalty
@@ -69,11 +79,15 @@ func newRXURLTest(opt URLTestOption, testTimeoutMs int) *rxURLTest {
 		testTimeoutMs = 5000
 	}
 	return &rxURLTest{
-		scoreWindow: window,
-		failPenalty: int64(penalty),
-		recheck:     opt.Recheck,
-		timeout:     time.Duration(testTimeoutMs) * time.Millisecond,
-		suspect:     map[C.Proxy]time.Time{},
+		scoreWindow:     window,
+		failPenalty:     int64(penalty),
+		recheck:         opt.Recheck,
+		timeout:         time.Duration(testTimeoutMs) * time.Millisecond,
+		failover:        opt.Failover,
+		failoverTimeout: rxFailoverTimeoutOption(opt.FailoverTimeout),
+		suspect:         map[C.Proxy]time.Time{},
+		realFails:       map[C.Proxy][]time.Time{},
+		waiting:         map[C.Proxy]map[*rxFailoverConn]struct{}{},
 	}
 }
 
@@ -101,8 +115,35 @@ func rxLastSample(p C.Proxy, testUrl string) time.Time {
 	return time.Time{}
 }
 
-// score is lower-is-better. Without a score window it is the upstream last delay.
+// score is lower-is-better: baseScore plus fail-penalty per real-traffic failure charged
+// to the node in the last 10 minutes (failover only). Callers hold r.mu.
 func (r *rxURLTest) score(p C.Proxy, testUrl string) int64 {
+	s := r.baseScore(p, testUrl)
+	if len(r.realFails) == 0 || r.missing(s) {
+		return s
+	}
+	if n := r.realFailsLocked(p, time.Now()); n > 0 {
+		s += n * r.failPenalty // n <= rxMaxRealFails
+		if r.scoreWindow <= 0 && s >= 0xffff {
+			s = 0xfffe // still a measured node, worse than any clean one
+		}
+	}
+	return s
+}
+
+// rxMedian returns the median of delays, which it sorts.
+func rxMedian(delays []int64) int64 {
+	sort.Slice(delays, func(i, j int) bool { return delays[i] < delays[j] })
+	n := len(delays)
+	if n%2 == 0 {
+		return (delays[n/2-1] + delays[n/2]) / 2
+	}
+	return delays[n/2]
+}
+
+// baseScore is the score from health checks alone. Without a score window it is the
+// upstream last delay.
+func (r *rxURLTest) baseScore(p C.Proxy, testUrl string) int64 {
 	if r.scoreWindow <= 0 {
 		return int64(p.LastDelayForTestUrl(testUrl))
 	}
@@ -122,13 +163,7 @@ func (r *rxURLTest) score(p C.Proxy, testUrl string) int64 {
 	if len(delays) == 0 {
 		return rxNoScore
 	}
-	sort.Slice(delays, func(i, j int) bool { return delays[i] < delays[j] })
-	n := len(delays)
-	median := delays[n/2]
-	if n%2 == 0 {
-		median = (delays[n/2-1] + delays[n/2]) / 2
-	}
-	return median + fails*r.failPenalty // <= 65535 + 10*60000
+	return rxMedian(delays) + fails*r.failPenalty // <= 65535 + 10*60000
 }
 
 // missing reports a score that carries no delay information.
@@ -189,6 +224,7 @@ func (r *rxURLTest) sweepLocked(proxies []C.Proxy, now time.Time) {
 	if r.committed != nil && (now.Sub(r.committedAt) > rxStateMaxAge || !rxIsMember(r.committed, proxies)) {
 		r.committed = nil
 	}
+	r.pruneRealFailsLocked(proxies, now)
 }
 
 // rxPinActive reports whether upstream pin semantics route traffic to a pinned member.
@@ -220,11 +256,13 @@ func (r *rxURLTest) selectFast(u *URLTest, proxies []C.Proxy) C.Proxy {
 	r.sweepLocked(proxies, now)
 
 	prev := u.fastNode
+	r.pinned = nil
 	if sel := u.selected; sel != "" {
 		for _, p := range proxies {
 			if p.Name() == sel && p.AliveForTestUrl(testUrl) {
 				r.logSwitch(u, prev, p, "pinned")
 				u.fastNode = p
+				r.pinned = p
 				return p
 			}
 		}
@@ -284,7 +322,7 @@ func (r *rxURLTest) selectFast(u *URLTest, proxies []C.Proxy) C.Proxy {
 		case !current.AliveForTestUrl(testUrl):
 			reason = "current failed its test"
 		case r.isSuspectLocked(current, testUrl, now):
-			reason = "current failed a group test"
+			reason = "current failed a group test or real traffic"
 		default:
 			reason = "better score beyond tolerance"
 		}

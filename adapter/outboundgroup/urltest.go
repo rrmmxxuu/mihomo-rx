@@ -17,9 +17,11 @@ import (
 type URLTestOption struct {
 	Tolerance uint16 `group:"tolerance,omitempty"`
 	// mihomo-rx
-	ScoreWindow int  `group:"score-window,omitempty"`
-	FailPenalty int  `group:"fail-penalty,omitempty"`
-	Recheck     bool `group:"recheck,omitempty"`
+	ScoreWindow     int  `group:"score-window,omitempty"`
+	FailPenalty     int  `group:"fail-penalty,omitempty"`
+	Recheck         bool `group:"recheck,omitempty"`
+	Failover        bool `group:"failover,omitempty"`
+	FailoverTimeout int  `group:"failover-timeout,omitempty"`
 }
 
 type URLTest struct {
@@ -79,6 +81,7 @@ func (u *URLTest) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Co
 		})
 	}
 
+	c, err = u.rxFailoverDial(ctx, metadata, proxy, c, err) // mihomo-rx
 	return c, err
 }
 
@@ -92,6 +95,7 @@ func (u *URLTest) ListenPacketContext(ctx context.Context, metadata *C.Metadata)
 		u.onDialFailed(proxy.Type(), err, u.healthCheck)
 	}
 
+	pc, err = u.rxFailoverListen(ctx, metadata, proxy, pc, err) // mihomo-rx
 	return pc, err
 }
 

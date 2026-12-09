@@ -204,8 +204,8 @@ func TestRXFailoverE2E(t *testing.T) {
 				assert.Equal(t, []string{"hello", "hello"}, bodies)
 				assert.Less(t, time.Since(start), 2*time.Second)
 				assert.Equal(t, otherBefore+1, nOther.dials.Load())
+				require.Eventually(t, func() bool { return rxRealFails(g, first) == 1 }, time.Second, 5*time.Millisecond)
 				assert.True(t, rxIsSuspect(g, first))
-				assert.Equal(t, 1, rxRealFails(g, first))
 				assert.NotEqual(t, first.Name(), g.fast(false).Name())
 			}
 			assert.Equal(t, tc.early, sawHandshake.Load(), "NeedHandshake reaches tunnel through the wrapper")

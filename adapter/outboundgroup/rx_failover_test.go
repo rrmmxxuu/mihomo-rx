@@ -236,8 +236,9 @@ func TestRXFailoverSilentNode(t *testing.T) {
 	assert.Less(t, took, 1500*time.Millisecond)
 	assert.Equal(t, int32(1), b.dials.Load())
 
+	// the blame follows the winning bytes right after the lock is released
+	require.Eventually(t, func() bool { return rxRealFails(g, a) == 1 }, time.Second, 5*time.Millisecond)
 	assert.True(t, rxIsSuspect(g, a))
-	assert.Equal(t, 1, rxRealFails(g, a))
 	assert.Equal(t, "b", g.fast(false).Name(), "selection leaves the blamed node at once")
 	assert.Equal(t, C.Chain{"b", "g"}, c.Chains())
 
@@ -415,11 +416,11 @@ func TestRXFailoverNotArmed(t *testing.T) {
 			_, err = c.Write(rxHello) // looks like TLS, but the server spoke first
 			require.NoError(t, err)
 		}},
-		"short first write": {hole, func(t *testing.T, c net.Conn) {
-			_, err := c.Write(rxHello[:3])
-			require.NoError(t, err)
-			_, err = c.Write(rxHello[3:])
-			require.NoError(t, err)
+		"plain http in pieces": {hole, func(t *testing.T, c net.Conn) {
+			for _, piece := range []string{"PO", "ST / HTTP/1.1\r\n", "Host: x\r\n\r\n"} {
+				_, err := c.Write([]byte(piece))
+				require.NoError(t, err)
+			}
 		}},
 	}
 	for name, tc := range cases {
@@ -822,5 +823,173 @@ func TestRXFailoverDropsStaleBytes(t *testing.T) {
 	}, 2*time.Second, 5*time.Millisecond, "the retry replaced the connection")
 	close(release) // a's late bytes arrive now, before b's echo
 	assert.Equal(t, rxHello, <-got)
-	assert.Equal(t, 1, rxRealFails(g, a))
+	require.Eventually(t, func() bool { return rxRealFails(g, a) == 1 }, time.Second, 5*time.Millisecond)
+}
+
+// Review: a ClientHello split across writes is still recognised.
+func TestRXFailoverFragmentedClientHello(t *testing.T) {
+	a := rxFoNodeOf("a", rxDialTo(rxServe(t, rxBlackhole)), 100)
+	b := rxFoNodeOf("b", rxDialTo(rxServe(t, rxEchoAfter(0))), 200)
+	g := rxFoGroup(t, rxFoOpt, a, b)
+	c, err := g.DialContext(context.Background(), rxMeta(t))
+	require.NoError(t, err)
+	defer c.Close()
+	fc := c.(*rxFailoverConn)
+	for _, piece := range [][]byte{rxHello[:3], rxHello[3:5]} {
+		_, err = c.Write(piece)
+		require.NoError(t, err)
+		fc.mu.Lock()
+		assert.Equal(t, rxFoIdle, fc.phase, "undecided below 6 bytes")
+		fc.mu.Unlock()
+	}
+	_, err = c.Write(rxHello[5:20])
+	require.NoError(t, err)
+	fc.mu.Lock()
+	assert.Equal(t, rxFoArmed, fc.phase)
+	fc.mu.Unlock()
+	_, err = c.Write(rxHello[20:])
+	require.NoError(t, err)
+	got := make([]byte, len(rxHello))
+	require.NoError(t, c.SetReadDeadline(time.Now().Add(2*time.Second)))
+	_, err = io.ReadFull(c, got)
+	require.NoError(t, err)
+	assert.Equal(t, rxHello, got, "the replay includes the undecided pieces")
+}
+
+// Review: a member whose dial hangs until the caller's deadline must leave time for
+// another member.
+func TestRXFailoverHangingDial(t *testing.T) {
+	ok := rxServe(t, rxEchoAfter(0))
+	t.Run("other member gets the rest of the time", func(t *testing.T) {
+		a := rxFoNodeOf("a", func(ctx context.Context, _ int32) (net.Conn, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}, 100)
+		b := rxFoNodeOf("b", rxDialTo(ok), 200)
+		g := rxFoGroup(t, rxFoOpt, a, b)
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		c, err := g.DialContext(ctx, rxMeta(t))
+		require.NoError(t, err)
+		defer c.Close()
+		assert.Less(t, time.Since(start), 150*time.Millisecond, "a gets half the time at most")
+		assert.Equal(t, int32(1), b.dials.Load())
+		assert.False(t, rxIsSuspect(g, a), "no blame before b answered")
+		got, err := rxExchange(t, c, 2*time.Second)
+		require.NoError(t, err)
+		assert.Equal(t, rxHello, got)
+		assert.True(t, rxIsSuspect(g, a))
+	})
+	t.Run("late member wins when the other fails", func(t *testing.T) {
+		a := rxFoNodeOf("a", func(ctx context.Context, k int32) (net.Conn, error) {
+			time.Sleep(700 * time.Millisecond) // over the 500 ms budget
+			return rxDialTo(ok)(ctx, k)
+		}, 100)
+		b := rxFoNodeOf("b", rxRefuse, 200)
+		g := rxFoGroup(t, rxFoOpt, a, b)
+		c, err := g.DialContext(context.Background(), rxMeta(t))
+		require.NoError(t, err)
+		defer c.Close()
+		assert.Equal(t, C.Chain{"a", "g"}, c.Chains())
+		got, err := rxExchange(t, c, 2*time.Second)
+		require.NoError(t, err)
+		assert.Equal(t, rxHello, got)
+		assert.Equal(t, 0, rxRealFails(g, a))
+	})
+	t.Run("abandoned late connection is closed", func(t *testing.T) {
+		var late atomic.Pointer[trackedConn]
+		a := rxFoNodeOf("a", func(ctx context.Context, k int32) (net.Conn, error) {
+			time.Sleep(700 * time.Millisecond)
+			nc, err := rxDialTo(ok)(context.Background(), k)
+			if err != nil {
+				return nil, err
+			}
+			tc := &trackedConn{Conn: nc}
+			late.Store(tc)
+			return tc, nil
+		}, 100)
+		b := rxFoNodeOf("b", rxDialTo(ok), 200)
+		g := rxFoGroup(t, rxFoOpt, a, b)
+		c, err := g.DialContext(context.Background(), rxMeta(t))
+		require.NoError(t, err)
+		defer c.Close()
+		assert.Equal(t, C.Chain{"b", "g"}, c.Chains())
+		assert.Eventually(t, func() bool {
+			tc := late.Load()
+			return tc != nil && tc.closed.Load()
+		}, 2*time.Second, 10*time.Millisecond)
+	})
+}
+
+// Review: after the replay, a slow but working first member that answers first wins over
+// a silent other member, and is not blamed.
+func TestRXFailoverRaceFirstMemberWins(t *testing.T) {
+	a := rxFoNodeOf("a", rxDialTo(rxServe(t, rxEchoAfter(800*time.Millisecond))), 100)
+	var bConn atomic.Pointer[trackedConn]
+	hole := rxServe(t, rxBlackhole)
+	b := rxFoNodeOf("b", func(ctx context.Context, k int32) (net.Conn, error) {
+		nc, err := rxDialTo(hole)(ctx, k)
+		if err != nil {
+			return nil, err
+		}
+		tc := &trackedConn{Conn: nc}
+		bConn.Store(tc)
+		return tc, nil
+	}, 200)
+	g := rxFoGroup(t, rxFoOpt, a, b)
+	c, err := g.DialContext(context.Background(), rxMeta(t))
+	require.NoError(t, err)
+	defer c.Close()
+	got, err := rxExchange(t, c, 3*time.Second)
+	require.NoError(t, err)
+	assert.Equal(t, rxHello, got)
+	assert.Equal(t, int32(1), b.dials.Load(), "the retry happened at T")
+	assert.Equal(t, 0, rxRealFails(g, a))
+	assert.False(t, rxIsSuspect(g, a))
+	assert.Equal(t, C.Chain{"a", "g"}, c.Chains())
+	assert.Eventually(t, func() bool { tc := bConn.Load(); return tc != nil && tc.closed.Load() },
+		time.Second, 10*time.Millisecond, "the losing connection is closed")
+	assert.NotNil(t, c.(*rxFailoverConn).passConn())
+	_, err = c.Write([]byte("more"))
+	require.NoError(t, err)
+	more := make([]byte, 4)
+	_, err = io.ReadFull(c, more)
+	require.NoError(t, err)
+	assert.Equal(t, "more", string(more))
+}
+
+// Review case with in-memory pipes: the first member answers after the replay reached a
+// silent other member.
+func TestRXFailoverRaceWithPipes(t *testing.T) {
+	primary, origin := net.Pipe()
+	candidate, alt := net.Pipe()
+	defer origin.Close()
+	defer alt.Close()
+	replayed := make(chan struct{})
+	go func() {
+		_, _ = io.ReadFull(origin, make([]byte, len(rxHello)))
+		<-replayed
+		time.Sleep(30 * time.Millisecond)
+		_, _ = origin.Write([]byte("working primary"))
+	}()
+	go func() {
+		_, _ = io.ReadFull(alt, make([]byte, len(rxHello)))
+		close(replayed)
+	}()
+	a := rxFoNodeOf("a", func(context.Context, int32) (net.Conn, error) { return primary, nil }, 100)
+	b := rxFoNodeOf("b", func(context.Context, int32) (net.Conn, error) { return candidate, nil }, 200)
+	g := rxFoGroup(t, rxFoOpt, a, b)
+	c, err := g.DialContext(context.Background(), rxMeta(t))
+	require.NoError(t, err)
+	defer c.Close()
+	require.NoError(t, c.SetReadDeadline(time.Now().Add(time.Second)))
+	_, err = c.Write(rxHello)
+	require.NoError(t, err)
+	c.(*rxFailoverConn).onTimeout()
+	reply := make([]byte, len("working primary"))
+	_, err = io.ReadFull(c, reply)
+	require.NoError(t, err)
+	assert.Equal(t, "working primary", string(reply))
+	assert.Equal(t, 0, rxRealFails(g, a))
 }

@@ -5,15 +5,19 @@ package outboundgroup
 //	failover: true          retry a broken connection through another member
 //	failover-timeout: 3000  cap in ms of the "no reply" timeout
 //
-//  1. A failed dial (TCP or UDP) is retried once through the best other member.
-//  2. A TCP connection whose first write is a TLS ClientHello is watched until the
-//     first byte comes back; the client's bytes are kept meanwhile (64 KiB at most,
-//     more disarms the watch). If no byte arrives within T = clamp(2 x the node's
-//     median delay, 1.5 s, failover-timeout), or the connection fails before any
-//     byte, the kept bytes are replayed on a connection through the best other
-//     member. The first connection stays open until the replay is sent and wins if
-//     it answers meanwhile. At most one retry per connection; after the first byte
-//     the wrapper only passes data through and lets sing's copy unwrap it.
+//  1. A failed dial (TCP or UDP) is retried once through the best other member. A TCP
+//     dial gets min(T, half the caller's remaining time); past that the other member
+//     is dialed while the first dial goes on, and the first dial is used if the other
+//     fails.
+//  2. A TCP connection whose first bytes (gathered until 6 are there) are a TLS
+//     ClientHello is watched until the first byte comes back; the client's bytes are
+//     kept meanwhile (64 KiB at most, more disarms the watch). If no byte arrives
+//     within T = clamp(2 x the node's median delay, 1.5 s, failover-timeout), or the
+//     connection fails before any byte, the kept bytes are replayed on a connection
+//     through the best other member. The first connection stays open: whichever
+//     answers first wins and the other is closed. At most one retry per connection;
+//     after the first byte the wrapper only passes data through and lets sing's copy
+//     unwrap it.
 //  3. The first member is blamed only with proof: the other member answered (its
 //     first byte; within T when the first member was retried for being silent or
 //     closing). Then it is marked suspect and charged a real failure, which adds
@@ -199,29 +203,130 @@ func (u *URLTest) rxFailoverAllowed(ctx context.Context, proxy C.Proxy) bool {
 	return !pinned && len(u.GetProxies(false)) > 1
 }
 
+// rxDialPrimary replaces the member dial in URLTest.DialContext. With failover it gives
+// the member a budget of min(T, half the time the caller has left): a dial still
+// running after it (a blackholed entry, SYN unanswered) yields an *rxSlowDial error, so
+// rxFailoverDial tries another member while this dial goes on in the background.
+func (u *URLTest) rxDialPrimary(ctx context.Context, metadata *C.Metadata, proxy C.Proxy) (C.Conn, error) {
+	if !u.rxFailoverAllowed(ctx, proxy) {
+		return proxy.DialContext(ctx, metadata)
+	}
+	budget := u.rx.replyTimeout(proxy, u.testUrl)
+	if deadline, ok := ctx.Deadline(); ok {
+		if half := time.Until(deadline) / 2; half < budget {
+			budget = half
+		}
+	}
+	if budget <= 0 {
+		return proxy.DialContext(ctx, metadata)
+	}
+	result := make(chan rxDialResult, 1)
+	go func() {
+		c, err := proxy.DialContext(ctx, metadata)
+		result <- rxDialResult{c, err}
+	}()
+	timer := time.NewTimer(budget)
+	defer timer.Stop()
+	select {
+	case r := <-result:
+		return r.conn, r.err
+	case <-timer.C:
+		return nil, &rxSlowDial{budget: budget, result: result}
+	}
+}
+
+type rxDialResult struct {
+	conn C.Conn
+	err  error
+}
+
+// rxSlowDial is a member dial that overran its budget and still runs.
+type rxSlowDial struct {
+	budget time.Duration
+	result chan rxDialResult
+}
+
+func (e *rxSlowDial) Error() string {
+	return fmt.Sprintf("no connection in %dms", e.budget.Milliseconds())
+}
+
+// abandon closes the dial's connection if it still succeeds.
+func (e *rxSlowDial) abandon() {
+	go func() {
+		if r := <-e.result; r.err == nil && r.conn != nil {
+			_ = r.conn.Close()
+		}
+	}()
+}
+
+// wait returns the dial's own result, or abandons it when ctx ends first.
+func (e *rxSlowDial) wait(ctx context.Context) (C.Conn, error) {
+	select {
+	case r := <-e.result:
+		return r.conn, r.err
+	case <-ctx.Done():
+		e.abandon()
+		return nil, ctx.Err()
+	}
+}
+
 // rxFailoverDial runs at the end of URLTest.DialContext with the upstream result.
 func (u *URLTest) rxFailoverDial(ctx context.Context, metadata *C.Metadata, proxy C.Proxy, c C.Conn, err error) (C.Conn, error) {
+	var slow *rxSlowDial
+	isSlow := err != nil && errors.As(err, &slow)
 	if !u.rxFailoverAllowed(ctx, proxy) {
+		if isSlow { // allowed a moment ago (e.g. pinned since): finish the dial as upstream
+			pc, perr := slow.wait(ctx)
+			if perr != nil {
+				return nil, perr
+			}
+			pc.AppendToChains(u)
+			return pc, nil
+		}
 		return c, err
 	}
 	if err == nil {
 		return newRXFailoverConn(ctx, u, proxy, metadata, c, rxFoIdle, nil, ""), nil
 	}
+	// late returns the member's own late connection when the other member failed
+	late := func() (C.Conn, error) {
+		if !isSlow {
+			return c, err
+		}
+		pc, perr := slow.wait(ctx)
+		if perr != nil {
+			return nil, perr
+		}
+		pc.AppendToChains(u)
+		return newRXFailoverConn(ctx, u, proxy, metadata, pc, rxFoIdle, nil, ""), nil
+	}
 	if ctx.Err() != nil {
+		if isSlow {
+			slow.abandon()
+		}
 		return c, err
 	}
 	alt := u.rx.pickAlt(u, proxy, false)
 	if alt == nil {
-		return c, err
+		return late()
 	}
 	reason := fmt.Sprintf("dial failed (%v)", err)
-	ac, aerr := alt.DialContext(ctx, metadata)
+	m := metadata
+	if isSlow { // the member's dial still uses metadata
+		reason = err.Error()
+		mc := *metadata
+		m = &mc
+	}
+	ac, aerr := alt.DialContext(ctx, m)
 	if aerr != nil {
 		if ctx.Err() == nil {
 			log.Infoln("[rx] %s: %s %s (%s), %s failed too: destination problem, no penalty",
 				u.Name(), proxy.Name(), reason, metadata.RemoteAddress(), alt.Name())
 		}
-		return c, err
+		return late()
+	}
+	if isSlow {
+		slow.abandon()
 	}
 	ac.AppendToChains(u)
 	// blame proxy once alt has answered
@@ -284,20 +389,31 @@ func rxCloseWrite(conn C.Conn) (ok bool, err error) {
 type rxFoPhase uint8
 
 const (
-	rxFoIdle   rxFoPhase = iota // nothing written yet
+	rxFoIdle   rxFoPhase = iota // fewer than 6 bytes written: not decided yet
 	rxFoArmed                   // a ClientHello went out: keeping client bytes, timer running
-	rxFoSwitch                  // retrying through another member
-	rxFoAlt                     // on the other member, waiting for its first byte (the proof)
+	rxFoSwitch                  // dialing another member and replaying
+	rxFoRace                    // both connections have the bytes: the first answer wins
+	rxFoLast                    // the other member failed: the first one alone, no retry
+	rxFoAlt                     // dial retry: on the other member, waiting for its first byte
 	rxFoPass                    // plain pass-through, final
 )
 
-// rxSwitch is one retry through another member.
+// rxSwitch is one retry through another member, until its replay went out.
 type rxSwitch struct {
-	done     chan struct{} // closed when the retry is over, whatever the outcome
+	done     chan struct{} // closed when the switch is over, whatever the outcome
 	finished bool
 	aborted  bool // the first member answered meanwhile
 	cancel   context.CancelFunc
 	conn     C.Conn // the new connection once dialed, so Close can stop its replay
+}
+
+// rxRace is the other member's connection racing the first one for the first byte.
+type rxRace struct {
+	conn     C.Conn
+	alt      C.Proxy
+	since    time.Time     // when it got the replay
+	done     chan struct{} // closed when the race is decided or the conn closed
+	resolved bool
 }
 
 type rxFailoverConn struct {
@@ -308,17 +424,20 @@ type rxFailoverConn struct {
 
 	mu        sync.Mutex
 	base      context.Context // the dial context's values; nil once no retry can happen
-	conn      C.Conn
-	gen       uint32 // bumped when conn is replaced
+	conn      C.Conn          // the connection Read and Write use
+	gen       uint32          // bumped when conn is replaced
 	phase     rxFoPhase
 	buf       []byte
 	timer     *time.Timer
 	sw        *rxSwitch
+	race      *rxRace
+	pending   []byte // first bytes of a race winner not read yet
+	oldDead   bool   // the first connection failed before a byte
 	closed    bool
-	alt       C.Proxy
+	alt       C.Proxy       // rxFoAlt: the member dialed instead
+	altSince  time.Time     // rxFoAlt: when
 	reason    string        // why primary was left
-	altSince  time.Time     // when alt got the client's bytes
-	proofIn   time.Duration // alt must answer within this to blame primary; 0 = any time
+	proofIn   time.Duration // the other member must answer within this to blame primary; 0 = any time
 	readDL    time.Time
 	writeDL   time.Time
 	dlChanged chan struct{} // closed and replaced when a deadline changes
@@ -358,7 +477,7 @@ func (c *rxFailoverConn) current() C.Conn {
 func (c *rxFailoverConn) passConn() C.Conn {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.phase == rxFoPass && !c.closed {
+	if c.phase == rxFoPass && !c.closed && len(c.pending) == 0 {
 		return c.conn
 	}
 	return nil
@@ -366,9 +485,9 @@ func (c *rxFailoverConn) passConn() C.Conn {
 
 func (c *rxFailoverConn) dest() string { return c.meta.RemoteAddress() }
 
-func (c *rxFailoverConn) armLocked(b []byte) {
+// armLocked starts watching for the first byte; buf holds the ClientHello so far.
+func (c *rxFailoverConn) armLocked() {
 	c.phase = rxFoArmed
-	c.buf = append(make([]byte, 0, len(b)), b...)
 	c.timer = time.AfterFunc(c.timeout, c.onTimeout)
 	r := c.u.rx
 	r.wmu.Lock()
@@ -406,6 +525,17 @@ func (c *rxFailoverConn) passLocked() {
 	c.base = nil
 }
 
+// resolveRaceLocked ends the race and returns the other member's connection.
+func (c *rxFailoverConn) resolveRaceLocked() *rxRace {
+	rc := c.race
+	if rc != nil && !rc.resolved {
+		rc.resolved = true
+		close(rc.done)
+	}
+	c.race = nil
+	return rc
+}
+
 func (c *rxFailoverConn) onTimeout() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -434,7 +564,7 @@ func (c *rxFailoverConn) startSwitchLocked(reason string, proofIn time.Duration)
 	c.sw, c.phase, c.reason, c.proofIn = sw, rxFoSwitch, reason, proofIn
 	data := c.buf
 	c.buf, c.base = nil, nil
-	go c.runSwitch(ctx, sw, c.conn, data)
+	go c.runSwitch(ctx, sw, data)
 }
 
 func (c *rxFailoverConn) finishSwitchLocked(sw *rxSwitch) {
@@ -444,9 +574,8 @@ func (c *rxFailoverConn) finishSwitchLocked(sw *rxSwitch) {
 	}
 }
 
-// runSwitch dials the other member and replays data; the first connection is closed
-// only once the replay went out.
-func (c *rxFailoverConn) runSwitch(ctx context.Context, sw *rxSwitch, old C.Conn, data []byte) {
+// runSwitch dials the other member and replays data, then races both connections.
+func (c *rxFailoverConn) runSwitch(ctx context.Context, sw *rxSwitch, data []byte) {
 	defer sw.cancel()
 	alt := c.u.rx.pickAlt(c.u, c.primary, false)
 	var nc C.Conn
@@ -481,8 +610,11 @@ func (c *rxFailoverConn) runSwitch(ctx context.Context, sw *rxSwitch, old C.Conn
 		return
 	}
 	if nc == nil { // keep the first connection, like upstream
-		c.phase = rxFoPass
 		c.finishSwitchLocked(sw)
+		c.phase = rxFoLast
+		if c.oldDead {
+			c.passLocked()
+		}
 		reason := c.reason
 		c.mu.Unlock()
 		if alt == nil {
@@ -497,24 +629,68 @@ func (c *rxFailoverConn) runSwitch(ctx context.Context, sw *rxSwitch, old C.Conn
 	for _, a := range c.chains {
 		nc.AppendToChains(a)
 	}
-	if !c.readDL.IsZero() {
-		_ = nc.SetReadDeadline(c.readDL)
-	}
 	if !c.writeDL.IsZero() {
 		_ = nc.SetWriteDeadline(c.writeDL)
 	}
-	c.conn, c.gen, c.phase = nc, c.gen+1, rxFoAlt
-	c.alt, c.altSince = alt, time.Now()
+	rc := &rxRace{conn: nc, alt: alt, since: time.Now(), done: make(chan struct{})}
+	c.race, c.phase = rc, rxFoRace
 	shut := c.writeShut
 	c.finishSwitchLocked(sw)
 	c.mu.Unlock()
 
-	_ = old.Close()
 	if shut {
-		if ok, _ := rxCloseWrite(nc); !ok {
-			_ = c.Close()
-		}
+		_, _ = rxCloseWrite(nc)
 	}
+	go c.raceRead(rc)
+}
+
+// raceRead waits for the other member's first byte; the first connection is read by Read.
+// It reads without the caller's read deadline: the race ends by an answer, an error, the
+// first connection's answer (which closes this one) or Close.
+func (c *rxFailoverConn) raceRead(rc *rxRace) {
+	b := make([]byte, 16<<10)
+	n, err := rc.conn.Read(b)
+
+	c.mu.Lock()
+	if c.closed || c.race != rc || rc.resolved {
+		c.mu.Unlock()
+		_ = rc.conn.Close() // lost the race, or closed
+		return
+	}
+	c.resolveRaceLocked()
+	reason := c.reason
+	if n > 0 { // the other member answered first
+		old := c.conn
+		c.conn, c.gen, c.pending = rc.conn, c.gen+1, b[:n]
+		c.passLocked()
+		if !c.readDL.IsZero() {
+			_ = rc.conn.SetReadDeadline(c.readDL)
+		}
+		if !c.writeDL.IsZero() {
+			_ = rc.conn.SetWriteDeadline(c.writeDL)
+		}
+		inTime := c.proofIn == 0 || time.Since(rc.since) <= c.proofIn
+		c.mu.Unlock()
+		_ = old.Close()
+		if inTime {
+			log.Infoln("[rx] %s: %s %s (%s), retried via %s: ok", c.u.Name(), c.primary.Name(), reason, c.dest(), rc.alt.Name())
+			c.u.rx.charge(c.u, c.primary)
+		} else {
+			log.Infoln("[rx] %s: %s %s (%s), %s answered late: slow destination, no penalty",
+				c.u.Name(), c.primary.Name(), reason, c.dest(), rc.alt.Name())
+		}
+		return
+	}
+	// the other member failed before a byte: the first one is all that is left
+	if c.oldDead {
+		c.passLocked()
+	} else {
+		c.phase = rxFoLast
+	}
+	c.mu.Unlock()
+	_ = rc.conn.Close()
+	log.Infoln("[rx] %s: %s %s (%s), %s failed too (%v): destination problem, no penalty",
+		c.u.Name(), c.primary.Name(), reason, c.dest(), rc.alt.Name(), err)
 }
 
 // gotData records the first byte read from the connection of generation gen. False
@@ -525,24 +701,28 @@ func (c *rxFailoverConn) gotData(gen uint32) bool {
 		c.mu.Unlock()
 		return false
 	}
+	var drop C.Conn
+	kept := ""
 	switch c.phase {
 	case rxFoIdle, rxFoArmed:
 		c.passLocked()
-	case rxFoSwitch: // the first member answered while the other was being dialed: keep it
+	case rxFoSwitch: // answered while the other member was being dialed
 		sw := c.sw
 		sw.aborted = true
 		sw.cancel()
-		pending := sw.conn
+		drop = sw.conn
 		c.finishSwitchLocked(sw)
 		c.passLocked()
-		reason := c.reason
-		c.mu.Unlock()
-		if pending != nil {
-			_ = pending.Close()
+		kept = "before the retry was ready"
+	case rxFoRace: // answered before the other member
+		if rc := c.resolveRaceLocked(); rc != nil {
+			drop = rc.conn
 		}
-		log.Debugln("[rx] %s: %s %s (%s) but answered before the retry was ready, kept",
-			c.u.Name(), c.primary.Name(), reason, c.dest())
-		return true
+		c.passLocked()
+		kept = "first in the race"
+	case rxFoLast:
+		c.passLocked()
+		kept = "after the other member failed"
 	case rxFoAlt:
 		inTime := c.proofIn == 0 || time.Since(c.altSince) <= c.proofIn
 		alt, reason := c.alt, c.reason
@@ -557,18 +737,26 @@ func (c *rxFailoverConn) gotData(gen uint32) bool {
 		}
 		return true
 	}
+	reason := c.reason
 	c.mu.Unlock()
+	if drop != nil {
+		_ = drop.Close()
+	}
+	if kept != "" {
+		log.Debugln("[rx] %s: %s %s (%s) but answered %s, kept", c.u.Name(), c.primary.Name(), reason, c.dest(), kept)
+	}
 	return true
 }
 
-// wait blocks until sw is over, the deadline of the direction passes, or Close.
-func (c *rxFailoverConn) wait(sw *rxSwitch, read bool) error {
+// wait blocks until done is closed, the deadline of the direction passes, or Close.
+func (c *rxFailoverConn) wait(done <-chan struct{}, read bool) error {
 	for {
-		c.mu.Lock()
-		if sw.finished {
-			c.mu.Unlock()
+		select {
+		case <-done:
 			return nil
+		default:
 		}
+		c.mu.Lock()
 		dl := c.writeDL
 		if read {
 			dl = c.readDL
@@ -587,7 +775,7 @@ func (c *rxFailoverConn) wait(sw *rxSwitch, read bool) error {
 			expired = timer.C
 		}
 		select {
-		case <-sw.done:
+		case <-done:
 			if timer != nil {
 				timer.Stop()
 			}
@@ -603,8 +791,8 @@ func (c *rxFailoverConn) wait(sw *rxSwitch, read bool) error {
 }
 
 // failed handles an error of the connection of generation gen before its first byte.
-// retry reports that the caller should try again on the current connection; otherwise
-// it returns err (or the deadline error of the wait).
+// For a read, retry means read again; for a write, it means the bytes were delivered by
+// the replay. Otherwise it returns err (or the deadline error of a wait).
 func (c *rxFailoverConn) failed(gen uint32, err error, read bool) (retry bool, _ error) {
 	c.mu.Lock()
 	if c.closed {
@@ -619,23 +807,38 @@ func (c *rxFailoverConn) failed(gen uint32, err error, read bool) (retry bool, _
 	if read {
 		dl = c.readDL
 	}
-	var sw *rxSwitch
+	if rxDeadlinePassed(dl) { // the caller's own deadline, not the node's fault
+		c.mu.Unlock()
+		return false, err
+	}
+	var done chan struct{}
 	switch c.phase {
 	case rxFoArmed:
-		if rxDeadlinePassed(dl) { // the caller's own deadline, not the node's fault
-			c.mu.Unlock()
-			return false, err
-		}
+		c.oldDead = true
 		what := "write failed"
 		if read {
 			what = "closed before reply"
 		}
 		c.startSwitchLocked(fmt.Sprintf("%s (%v)", what, err), c.timeout)
-		sw = c.sw
+		done = c.sw.done
 	case rxFoSwitch:
-		sw = c.sw
+		c.oldDead = true
+		done = c.sw.done
+	case rxFoRace:
+		c.oldDead = true
+		done = c.race.done
+	case rxFoLast:
+		if read {
+			reason := c.reason
+			c.passLocked()
+			c.mu.Unlock()
+			log.Debugln("[rx] %s: %s %s (%s), failed after the other member did: %v", c.u.Name(), c.primary.Name(), reason, c.dest(), err)
+			return false, err
+		}
+		c.mu.Unlock()
+		return false, err
 	case rxFoAlt:
-		if read && !rxDeadlinePassed(dl) {
+		if read {
 			alt, reason := c.alt, c.reason
 			c.passLocked()
 			c.mu.Unlock()
@@ -651,16 +854,30 @@ func (c *rxFailoverConn) failed(gen uint32, err error, read bool) (retry bool, _
 	}
 	c.mu.Unlock()
 
-	if werr := c.wait(sw, read); werr != nil {
-		return false, werr
+	for {
+		if werr := c.wait(done, read); werr != nil {
+			return false, werr
+		}
+		c.mu.Lock()
+		switch {
+		case c.closed:
+			c.mu.Unlock()
+			return false, err
+		case c.gen != gen:
+			c.mu.Unlock()
+			return true, nil
+		case c.phase == rxFoRace:
+			if !read { // the replay carried these bytes
+				c.mu.Unlock()
+				return true, nil
+			}
+			done = c.race.done // the switch is over: wait for the other member's answer
+			c.mu.Unlock()
+		default:
+			c.mu.Unlock()
+			return false, err
+		}
 	}
-	c.mu.Lock()
-	swapped := c.gen != gen && !c.closed
-	c.mu.Unlock()
-	if swapped {
-		return true, nil
-	}
-	return false, err
 }
 
 // Read implements net.Conn.
@@ -670,6 +887,15 @@ func (c *rxFailoverConn) Read(p []byte) (int, error) {
 		if c.closed {
 			c.mu.Unlock()
 			return 0, net.ErrClosed
+		}
+		if len(c.pending) > 0 {
+			n := copy(p, c.pending)
+			c.pending = c.pending[n:]
+			if len(c.pending) == 0 {
+				c.pending = nil
+			}
+			c.mu.Unlock()
+			return n, nil
 		}
 		conn, gen, phase := c.conn, c.gen, c.phase
 		c.mu.Unlock()
@@ -702,20 +928,21 @@ func (c *rxFailoverConn) Write(b []byte) (int, error) {
 			c.mu.Unlock()
 			return 0, net.ErrClosed
 		}
+		var wait chan struct{}
 		switch c.phase {
 		case rxFoSwitch: // the bytes must follow the replay
-			sw := c.sw
-			c.mu.Unlock()
-			if err := c.wait(sw, false); err != nil {
-				return 0, err
-			}
-			continue
+			wait = c.sw.done
+		case rxFoRace: // and go to the connection that wins
+			wait = c.race.done
 		case rxFoIdle:
 			if len(b) > 0 { // an empty write (tunnel's handshake without data) decides nothing
-				if rxIsClientHello(b) {
-					c.armLocked(b)
-				} else {
-					c.passLocked()
+				c.buf = append(c.buf, b...)
+				if len(c.buf) >= 6 { // enough to tell a ClientHello
+					if rxIsClientHello(c.buf) && len(c.buf) <= rxFailoverBufCap {
+						c.armLocked()
+					} else {
+						c.passLocked()
+					}
 				}
 			}
 		case rxFoArmed:
@@ -724,6 +951,13 @@ func (c *rxFailoverConn) Write(b []byte) (int, error) {
 			} else {
 				c.buf = append(c.buf, b...)
 			}
+		}
+		if wait != nil {
+			c.mu.Unlock()
+			if err := c.wait(wait, false); err != nil {
+				return 0, err
+			}
+			continue
 		}
 		conn, gen, kept := c.conn, c.gen, c.phase == rxFoArmed
 		c.mu.Unlock()
@@ -776,7 +1010,10 @@ func (c *rxFailoverConn) Close() error {
 			pending = sw.conn
 			c.finishSwitchLocked(sw)
 		}
-		c.buf, c.base = nil, nil
+		if rc := c.resolveRaceLocked(); rc != nil {
+			pending = rc.conn
+		}
+		c.buf, c.base, c.pending = nil, nil, nil
 	}
 	conn := c.conn
 	c.mu.Unlock()
@@ -786,12 +1023,19 @@ func (c *rxFailoverConn) Close() error {
 	return conn.Close()
 }
 
-// CloseWrite half-closes the current connection and, after a retry, the new one.
+// CloseWrite half-closes the current connection and the racing or next one.
 func (c *rxFailoverConn) CloseWrite() error {
 	c.mu.Lock()
 	c.writeShut = true
 	conn := c.conn
+	var racing C.Conn
+	if c.race != nil {
+		racing = c.race.conn
+	}
 	c.mu.Unlock()
+	if racing != nil {
+		_, _ = rxCloseWrite(racing)
+	}
 	if ok, err := rxCloseWrite(conn); ok {
 		return err
 	}
@@ -804,6 +1048,9 @@ func (c *rxFailoverConn) setDeadlineLocked(read, write bool, t time.Time) error 
 	}
 	if write {
 		c.writeDL = t
+		if c.race != nil {
+			_ = c.race.conn.SetWriteDeadline(t)
+		}
 	}
 	if c.phase != rxFoPass {
 		close(c.dlChanged)
@@ -855,6 +1102,9 @@ func (c *rxFailoverConn) AppendToChains(a C.ProxyAdapter) {
 	defer c.mu.Unlock()
 	c.chains = append(c.chains, a)
 	c.conn.AppendToChains(a)
+	if c.race != nil {
+		c.race.conn.AppendToChains(a)
+	}
 }
 
 // NeedHandshake forwards the current connection's EarlyConn state, so tunnel still

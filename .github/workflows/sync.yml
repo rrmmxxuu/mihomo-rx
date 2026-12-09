@@ -1,0 +1,177 @@
+# Rebase the rx patch onto the newest upstream stable tag, test, build linux-amd64, release.
+#
+# Branches: rx = upstream stable tag + patch commits; rx-ci (default) = this workflow.
+# Releases: rx-v<upstream>.<n>; asset mihomo-linux-amd64-compatible-<tag>.gz, the name
+# clash-for-linux builds from MIHOMO_DOWNLOAD_BASE + MIHOMO_VERSION.
+name: sync
+
+on:
+  schedule:
+    - cron: "17 3 * * *" # daily, 11:17 Asia/Shanghai
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Build a new release even if rx is unchanged"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://github.com/MetaCubeX/mihomo.git
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout rx
+        uses: actions/checkout@v4
+        with:
+          ref: rx
+          fetch-depth: 0
+
+      - name: Find base and latest upstream stable tag
+        id: tags
+        run: |
+          set -euo pipefail
+          git config user.name "mihomo-rx bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "$UPSTREAM"
+          # only stable tags vX.Y.Z; fetched locally, never pushed
+          git fetch --no-tags upstream '+refs/tags/v*:refs/tags/v*'
+          stable=$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V)
+          latest=$(echo "$stable" | tail -1)
+          base=""
+          for t in $(echo "$stable" | sort -rV); do
+            if git merge-base --is-ancestor "$t" HEAD; then base=$t; break; fi
+          done
+          [ -n "$base" ] || { echo "no upstream stable tag under rx"; exit 1; }
+          echo "base=$base latest=$latest"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+
+      - name: Rebase onto the latest tag
+        id: rebase
+        if: steps.tags.outputs.base != steps.tags.outputs.latest
+        run: |
+          set -euo pipefail
+          if ! git rebase --onto "${{ steps.tags.outputs.latest }}" "${{ steps.tags.outputs.base }}" HEAD; then
+            git diff --name-only --diff-filter=U > /tmp/conflicts.txt || true
+            git rebase --abort || true
+            exit 1
+          fi
+
+      - name: Decide release tag
+        id: rel
+        run: |
+          set -euo pipefail
+          upstream="${{ steps.tags.outputs.latest }}"
+          head=$(git rev-parse HEAD)
+          git fetch --tags origin
+          # a release tag already on this exact commit: nothing to do unless forced
+          existing=$(git tag -l "rx-${upstream}.*" --points-at "$head" | sort -V | tail -1)
+          if [ -n "$existing" ] && [ "${{ inputs.force }}" != "true" ]; then
+            echo "up to date: $existing"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          n=$(git tag -l "rx-${upstream}.*" | sed "s/^rx-${upstream}\.//" | sort -n | tail -1)
+          n=$(( ${n:-0} + 1 ))
+          echo "tag=rx-${upstream}.${n}" >> "$GITHUB_OUTPUT"
+          echo "version=${upstream}-rx${n}" >> "$GITHUB_OUTPUT"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Go
+        if: steps.rel.outputs.skip != 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          check-latest: true
+
+      - name: Test
+        if: steps.rel.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          go vet ./adapter/... ./constant/...
+          go test -race -count=1 ./adapter/... ./constant/...
+
+      - name: Build linux-amd64
+        if: steps.rel.outputs.skip != 'true'
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: amd64
+          GOAMD64: v1
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.rel.outputs.version }}"
+          BUILDTIME=$(date -u)
+          go build -tags with_gvisor -trimpath \
+            -ldflags "-X 'github.com/metacubex/mihomo/constant.Version=${VERSION}' -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILDTIME}' -w -s -buildid=" \
+            -o mihomo .
+          ./mihomo -v
+          asset="mihomo-linux-amd64-compatible-${{ steps.rel.outputs.tag }}.gz"
+          gzip -c mihomo > "$asset"
+          sha256sum "$asset" > "$asset.sha256"
+
+      - name: Push rx and release
+        if: steps.rel.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.rel.outputs.tag }}"
+          if [ "${{ steps.tags.outputs.base }}" != "${{ steps.tags.outputs.latest }}" ]; then
+            git push --force origin HEAD:refs/heads/rx
+          fi
+          git tag "$tag" HEAD
+          git push origin "refs/tags/$tag"
+          {
+            echo "Upstream: [${{ steps.tags.outputs.latest }}](https://github.com/MetaCubeX/mihomo/releases/tag/${{ steps.tags.outputs.latest }}) + rx patch"
+            echo
+            echo '```'
+            git log --oneline "${{ steps.tags.outputs.latest }}..HEAD"
+            echo '```'
+          } > notes.md
+          gh release create "$tag" --title "$tag" --notes-file notes.md \
+            mihomo-linux-amd64-compatible-"$tag".gz mihomo-linux-amd64-compatible-"$tag".gz.sha256
+
+      - name: Open an issue on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="sync failed: ${{ steps.tags.outputs.base }} -> ${{ steps.tags.outputs.latest }}"
+          if gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number' | grep -q .; then
+            exit 0
+          fi
+          body="Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          if [ -s /tmp/conflicts.txt ]; then
+            body="$body"$'\n\nRebase conflicts in:\n'"$(sed 's/^/- /' /tmp/conflicts.txt)"
+          fi
+          gh issue create --title "$title" --body "$body"
+
+  keepalive:
+    # GitHub disables schedules after 60 days without repository activity
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: rx-ci
+      - name: Empty commit when rx-ci is older than 50 days
+        run: |
+          set -euo pipefail
+          last=$(git log -1 --format=%ct)
+          if [ $(( $(date +%s) - last )) -gt $(( 50 * 86400 )) ]; then
+            git config user.name "mihomo-rx bot"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --allow-empty -m "keepalive"
+            git push origin HEAD:rx-ci
+          fi

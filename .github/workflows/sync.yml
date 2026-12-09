@@ -1,8 +1,9 @@
 # Rebase the rx patch onto the newest upstream stable tag, test, build linux-amd64, release.
 #
 # Branches: rx = upstream stable tag + patch commits; rx-ci (default) = this workflow.
-# Releases: rx-v<upstream>.<n>; asset mihomo-linux-amd64-compatible-<tag>.gz, the name
-# clash-for-linux builds from MIHOMO_DOWNLOAD_BASE + MIHOMO_VERSION.
+# Releases: rx-v<upstream>.<n>; assets mihomo-linux-amd64-compatible-<tag>.gz (the name
+# clash-for-linux builds from MIHOMO_DOWNLOAD_BASE + MIHOMO_VERSION) and
+# mihomo-linux-amd64-v3-<tag>.gz (OpenClash update-mihomo-core).
 name: sync
 
 on:
@@ -102,24 +103,27 @@ jobs:
           go vet ./adapter/... ./constant/...
           go test -race -count=1 ./adapter/... ./constant/...
 
-      - name: Build linux-amd64
+      - name: Build linux-amd64 (v1 compatible + v3)
         if: steps.rel.outputs.skip != 'true'
         env:
           CGO_ENABLED: "0"
           GOOS: linux
           GOARCH: amd64
-          GOAMD64: v1
         run: |
           set -euo pipefail
           VERSION="${{ steps.rel.outputs.version }}"
+          TAG="${{ steps.rel.outputs.tag }}"
           BUILDTIME=$(date -u)
-          go build -tags with_gvisor -trimpath \
-            -ldflags "-X 'github.com/metacubex/mihomo/constant.Version=${VERSION}' -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILDTIME}' -w -s -buildid=" \
-            -o mihomo .
-          ./mihomo -v
-          asset="mihomo-linux-amd64-compatible-${{ steps.rel.outputs.tag }}.gz"
-          gzip -c mihomo > "$asset"
-          sha256sum "$asset" > "$asset.sha256"
+          # v1 = clash-for-linux "compatible" name; v3 = OpenClash update-mihomo-core
+          for level in v1 v3; do
+            GOAMD64=$level go build -tags with_gvisor -trimpath \
+              -ldflags "-X 'github.com/metacubex/mihomo/constant.Version=${VERSION}' -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILDTIME}' -w -s -buildid=" \
+              -o mihomo-$level .
+          done
+          ./mihomo-v1 -v
+          gzip -c mihomo-v1 > "mihomo-linux-amd64-compatible-${TAG}.gz"
+          gzip -c mihomo-v3 > "mihomo-linux-amd64-v3-${TAG}.gz"
+          sha256sum mihomo-linux-amd64-*-"${TAG}".gz > "sha256sums-${TAG}.txt"
 
       - name: Push rx and release
         if: steps.rel.outputs.skip != 'true'
@@ -141,7 +145,7 @@ jobs:
             echo '```'
           } > notes.md
           gh release create "$tag" --title "$tag" --notes-file notes.md \
-            mihomo-linux-amd64-compatible-"$tag".gz mihomo-linux-amd64-compatible-"$tag".gz.sha256
+            mihomo-linux-amd64-compatible-"$tag".gz mihomo-linux-amd64-v3-"$tag".gz sha256sums-"$tag".txt
 
       - name: Open an issue on failure
         if: failure()

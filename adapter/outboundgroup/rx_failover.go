@@ -121,31 +121,18 @@ func (r *rxURLTest) pruneRealFailsLocked(proxies []C.Proxy, now time.Time) {
 // next own sample) and its score carries a real failure for 10 minutes. Connections
 // still waiting for p's first byte (to target, or all of them for the group) retry now.
 //
-// Cascade guard: when blame of either kind would hit rxCascadeMembers distinct members
+// Cascade guard: when blame for the group would hit rxCascadeMembers distinct members
 // within rxCascadeWindow, the problem is not the members (a cross-border slowdown, the
-// destination network): the blame of that window is taken back and nothing is blamed
-// for rxCascadeHold. Retrying connections through other members goes on meanwhile.
+// destination network): the blame of that window, per-target blame included, is taken
+// back and nothing is blamed for rxCascadeHold. Per-target blame alone never trips it:
+// one destination failing through every member only ever affects that destination.
+// Retrying connections through other members goes on meanwhile.
 func (r *rxURLTest) charge(u *URLTest, p C.Proxy, target string) {
 	now := time.Now()
 	r.mu.Lock()
 	if now.Before(r.guardUntil) {
 		r.mu.Unlock()
 		log.Debugln("[rx] %s: %s not blamed: widespread problem", u.Name(), p.Name())
-		return
-	}
-	for q, t := range r.charged {
-		if now.Sub(t) > rxCascadeWindow {
-			delete(r.charged, q)
-		}
-	}
-	r.charged[p] = now
-	if n := len(r.charged); n >= rxCascadeMembers {
-		r.guardUntil = now.Add(rxCascadeHold)
-		r.unchargeLocked(now.Add(-rxCascadeWindow))
-		r.mu.Unlock()
-		u.fastSingle.Reset()
-		log.Infoln("[rx] %s: %d members failed within %ds: widespread problem, no penalty",
-			u.Name(), n, int(rxCascadeWindow.Seconds()))
 		return
 	}
 	group := target == ""
@@ -156,6 +143,21 @@ func (r *rxURLTest) charge(u *URLTest, p C.Proxy, target string) {
 		group = targets >= rxEscalateTargets
 	}
 	if group {
+		for q, t := range r.charged {
+			if now.Sub(t) > rxCascadeWindow {
+				delete(r.charged, q)
+			}
+		}
+		r.charged[p] = now
+		if n := len(r.charged); n >= rxCascadeMembers {
+			r.guardUntil = now.Add(rxCascadeHold)
+			r.unchargeLocked(now.Add(-rxCascadeWindow))
+			r.mu.Unlock()
+			u.fastSingle.Reset()
+			log.Infoln("[rx] %s: %d members failed within %ds: widespread problem, no penalty",
+				u.Name(), n, int(rxCascadeWindow.Seconds()))
+			return
+		}
 		r.suspect[p] = now
 		if r.committed == p {
 			r.committed = nil

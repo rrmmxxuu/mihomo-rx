@@ -25,6 +25,7 @@ concurrency:
 
 env:
   UPSTREAM: https://github.com/MetaCubeX/mihomo.git
+  GH_REPO: ${{ github.repository }} # gh would otherwise pick the `upstream` remote
 
 jobs:
   sync:

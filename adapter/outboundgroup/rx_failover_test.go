@@ -1140,21 +1140,30 @@ func TestRXCascadeGuard(t *testing.T) {
 	r.targetFails["old.com"] = map[C.Proxy]time.Time{d: old} // blame from before the window
 	r.mu.Unlock()
 
-	// both kinds of blame count: a for one target, b for the group
+	// group-wide blame counts: a by escalation, b by a UDP listen; per-target blame
+	// alone (c) does not
 	r.charge(g, a, "t1.com")
+	r.charge(g, a, "t2.com")
 	r.charge(g, b, "")
-	assert.True(t, rxBlamed(g, a, "t1.com"))
-	assert.False(t, rxIsSuspect(g, a))
+	r.charge(g, c, "x.com")
+	assert.True(t, rxIsSuspect(g, a))
+	assert.Equal(t, 1, rxRealFails(g, a))
 	assert.True(t, rxIsSuspect(g, b))
 	assert.Equal(t, 1, rxRealFails(g, b))
+	assert.True(t, rxBlamed(g, c, "x.com"))
+	assert.False(t, rxIsSuspect(g, c))
+	r.mu.Lock()
+	assert.True(t, r.guardUntil.IsZero(), "two members blamed for the group, one for a target")
+	r.mu.Unlock()
 
-	r.charge(g, c, "t2.com") // third distinct member within 60 s
-	for _, p := range []C.Proxy{a, b, c} {
+	r.charge(g, d, "") // third distinct member blamed for the group within 60 s
+	for _, p := range []C.Proxy{a, b, c, d} {
 		assert.False(t, rxIsSuspect(g, p), p.Name())
 		assert.Equal(t, 0, rxRealFails(g, p), p.Name())
 	}
 	assert.False(t, rxBlamed(g, a, "t1.com"), "per-target blame of the window is taken back")
-	assert.False(t, rxBlamed(g, c, "t2.com"))
+	assert.False(t, rxBlamed(g, a, "t2.com"))
+	assert.False(t, rxBlamed(g, c, "x.com"))
 	assert.True(t, rxBlamed(g, d, "old.com"), "blame from before the window stays")
 	assert.Equal(t, 1, rxTargetEntries(g))
 	assert.True(t, rxIsSuspect(g, e), "a mark from a recheck stays")

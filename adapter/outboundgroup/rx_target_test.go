@@ -328,3 +328,68 @@ func TestRXPerTargetRetryChoice(t *testing.T) {
 		})
 	}
 }
+
+// One destination failing through every member is that destination's problem: the
+// cascade guard does not trip, the blame stays for that target and nothing else.
+func TestRXPerTargetNoCascade(t *testing.T) {
+	ok := rxServe(t, rxEchoAfter(0))
+	var nodes []*rxFoNode
+	var members []C.Proxy
+	for i, name := range []string{"a", "b", "c", "d", "e"} {
+		n := rxFoNodeOf(name, rxDialTo(ok), uint16(100+10*i))
+		nodes = append(nodes, n)
+		members = append(members, n)
+	}
+	g := rxFoGroup(t, rxFoOpt, members...)
+	require.Equal(t, "a", g.fast(false).Name())
+	dial := func(addr string) C.Chain {
+		t.Helper()
+		m := &C.Metadata{NetWork: C.TCP}
+		require.NoError(t, m.SetRemoteAddress(addr))
+		conn, err := g.DialContext(context.Background(), m)
+		require.NoError(t, err)
+		defer conn.Close()
+		got, err := rxExchange(t, conn, 2*time.Second)
+		require.NoError(t, err)
+		assert.Equal(t, rxHello, got)
+		return conn.Chains()
+	}
+
+	for _, p := range members[:4] { // within a second, well inside 60 s
+		g.rx.charge(g, p, rxMetaTarget)
+	}
+	g.rx.mu.Lock()
+	assert.True(t, g.rx.guardUntil.IsZero(), "no cascade guard")
+	assert.Empty(t, g.rx.charged)
+	g.rx.mu.Unlock()
+	for _, p := range members[:4] {
+		assert.True(t, rxBlamed(g, p, rxMetaTarget), p.Name())
+		assert.False(t, rxIsSuspect(g, p), p.Name())
+		assert.Equal(t, 0, rxRealFails(g, p), p.Name())
+	}
+	assert.Equal(t, 4, rxTargetEntries(g), "only that target")
+	assert.Equal(t, "a", g.fast(false).Name())
+
+	assert.Equal(t, C.Chain{"e", "g"}, dial("example.com:443"), "the one member left for it")
+	assert.Equal(t, C.Chain{"a", "g"}, dial("other.org:443"), "other targets unaffected")
+
+	// every member blamed for it: no candidate, the group's choice as upstream
+	g.rx.charge(g, members[4], rxMetaTarget)
+	assert.Equal(t, 5, rxTargetEntries(g))
+	assert.Equal(t, C.Chain{"a", "g"}, dial("example.com:443"))
+	assert.Equal(t, int32(2), nodes[0].dials.Load())
+
+	// blame for the group still trips the guard, and takes the window's blame back
+	g.rx.charge(g, members[0], "")
+	g.rx.charge(g, members[1], "")
+	assert.True(t, rxIsSuspect(g, members[1]))
+	g.rx.charge(g, members[2], "")
+	g.rx.mu.Lock()
+	assert.False(t, g.rx.guardUntil.IsZero())
+	g.rx.mu.Unlock()
+	assert.Equal(t, 0, rxTargetEntries(g))
+	for _, p := range members[:3] {
+		assert.False(t, rxIsSuspect(g, p), p.Name())
+		assert.Equal(t, 0, rxRealFails(g, p), p.Name())
+	}
+}

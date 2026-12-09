@@ -153,15 +153,12 @@ func (r *rxURLTest) isSuspectLocked(p C.Proxy, testUrl string, now time.Time) bo
 }
 
 // bestLocked returns the alive node with the lowest score, first in member order on a
-// tie, skipping exclude and, when skipSuspect, the suspects.
-func (r *rxURLTest) bestLocked(testUrl string, proxies []C.Proxy, exclude C.Proxy, skipSuspect bool, now time.Time) (C.Proxy, int64) {
+// tie, among the nodes skip does not reject.
+func (r *rxURLTest) bestLocked(testUrl string, proxies []C.Proxy, skip func(C.Proxy) bool) (C.Proxy, int64) {
 	var best C.Proxy
 	var bestScore int64
 	for _, p := range proxies {
-		if p == exclude || !p.AliveForTestUrl(testUrl) {
-			continue
-		}
-		if skipSuspect && r.isSuspectLocked(p, testUrl, now) {
+		if !p.AliveForTestUrl(testUrl) || (skip != nil && skip(p)) {
 			continue
 		}
 		if s := r.score(p, testUrl); best == nil || s < bestScore {
@@ -171,7 +168,43 @@ func (r *rxURLTest) bestLocked(testUrl string, proxies []C.Proxy, exclude C.Prox
 	return best, bestScore
 }
 
-// selectFast replaces the upstream url-test choice and stores it in u.fastNode:
+func rxIsMember(p C.Proxy, proxies []C.Proxy) bool {
+	for _, q := range proxies {
+		if q == p {
+			return true
+		}
+	}
+	return false
+}
+
+// sweepLocked drops state about members that are gone or too old, so replaced proxy
+// objects are not kept alive.
+func (r *rxURLTest) sweepLocked(proxies []C.Proxy, now time.Time) {
+	for p, marked := range r.suspect {
+		if now.Sub(marked) > rxStateMaxAge || !rxIsMember(p, proxies) {
+			delete(r.suspect, p)
+		}
+	}
+	if r.committed != nil && (now.Sub(r.committedAt) > rxStateMaxAge || !rxIsMember(r.committed, proxies)) {
+		r.committed = nil
+	}
+}
+
+// rxPinActive reports whether upstream pin semantics route traffic to a pinned member.
+func rxPinActive(u *URLTest, proxies []C.Proxy) bool {
+	if sel := u.selected; sel != "" {
+		for _, p := range proxies {
+			if p.Name() == sel && p.AliveForTestUrl(u.testUrl) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// selectFast replaces the upstream url-test choice (pin included) and stores it in
+// u.fastNode:
+//   - an alive pinned member wins, as upstream;
 //   - the current node is left at once when it is gone, dead or suspect;
 //   - otherwise it is kept unless the best node scores better by more than tolerance;
 //   - a node committed by a successful recheck is displaced only by a node with a
@@ -183,38 +216,38 @@ func (r *rxURLTest) selectFast(u *URLTest, proxies []C.Proxy) C.Proxy {
 	defer r.mu.Unlock()
 	now := time.Now()
 	testUrl := u.testUrl
+	r.sweepLocked(proxies, now)
 
-	find := func(p C.Proxy) C.Proxy {
-		if p == nil {
-			return nil
-		}
-		for _, q := range proxies {
-			if q == p {
-				return q
+	if sel := u.selected; sel != "" {
+		for _, p := range proxies {
+			if p.Name() == sel && p.AliveForTestUrl(testUrl) {
+				u.fastNode = p
+				return p
 			}
 		}
-		for _, q := range proxies { // a provider update replaces the member objects
-			if q.Name() == p.Name() {
-				return q
-			}
-		}
-		return nil
 	}
 
-	current := find(u.fastNode)
-	committed := false
-	if r.committed != nil {
-		if c := find(r.committed); c != nil && now.Sub(r.committedAt) <= rxStateMaxAge {
-			current, committed = c, true
-		} else {
-			r.committed = nil
+	var current C.Proxy
+	committed := r.committed != nil
+	if committed {
+		current = r.committed
+	} else if u.fastNode != nil {
+		for _, q := range proxies { // upstream matches the current node by name
+			if q == u.fastNode {
+				current = q
+				break
+			}
+			if current == nil && q.Name() == u.fastNode.Name() {
+				current = q
+			}
 		}
 	}
+	suspect := func(p C.Proxy) bool { return r.isSuspectLocked(p, testUrl, now) }
 	currentOK := current != nil && current.AliveForTestUrl(testUrl) && !r.isSuspectLocked(current, testUrl, now)
 
-	best, bestScore := r.bestLocked(testUrl, proxies, nil, true, now)
+	best, bestScore := r.bestLocked(testUrl, proxies, suspect)
 	if best == nil { // only suspects are alive: a suspect beats a dead node
-		best, bestScore = r.bestLocked(testUrl, proxies, nil, false, now)
+		best, bestScore = r.bestLocked(testUrl, proxies, nil)
 	}
 
 	var res C.Proxy
@@ -227,15 +260,23 @@ func (r *rxURLTest) selectFast(u *URLTest, proxies []C.Proxy) C.Proxy {
 		} else {
 			res = proxies[0]
 		}
+	case currentOK && committed:
+		// only fresh evidence displaces a verified node
+		fresh, freshScore := r.bestLocked(testUrl, proxies, func(p C.Proxy) bool {
+			return p == current || suspect(p) || !rxLastSample(p, testUrl).After(r.committedAt)
+		})
+		if fresh != nil && !r.missing(freshScore) && r.score(current, testUrl) > freshScore+int64(u.tolerance) {
+			res = fresh
+		} else {
+			res = current
+		}
 	case currentOK && r.score(current, testUrl) <= bestScore+int64(u.tolerance):
-		res = current
-	case currentOK && committed && !rxLastSample(best, testUrl).After(r.committedAt):
 		res = current
 	default:
 		res = best
 	}
 
-	if r.committed != nil && res != current {
+	if r.committed != nil && res != r.committed {
 		r.committed = nil
 	}
 	u.fastNode = res
@@ -271,7 +312,14 @@ func (u *URLTest) RecheckURLTest(ctx context.Context, trace *C.URLTestTrace, pro
 		return 0, false // the test failed before this group picked a member
 	}
 	if failed.Name() == u.selected {
-		return 0, false // a pinned member keeps upstream pin semantics
+		return 0, false // the failed member was the pinned one: upstream pin semantics
+	}
+	budget := r.timeout
+	if deadline, ok := ctx.Deadline(); ok {
+		if !deadline.After(trace.Start) {
+			return 0, false // the caller gave this test no time at all
+		}
+		budget = deadline.Sub(trace.Start) // the caller's own test timeout
 	}
 
 	now := time.Now()
@@ -280,30 +328,44 @@ func (u *URLTest) RecheckURLTest(ctx context.Context, trace *C.URLTestTrace, pro
 	if r.committed == failed {
 		r.committed = nil
 	}
-	next, _ := r.bestLocked(u.testUrl, u.GetProxies(false), failed, true, now)
+	next, _ := r.bestLocked(u.testUrl, u.GetProxies(false), func(p C.Proxy) bool {
+		return p == failed || r.isSuspectLocked(p, u.testUrl, now)
+	})
 	r.mu.Unlock()
-	defer u.fastSingle.Reset() // real traffic leaves the suspect at once
+	u.fastSingle.Reset() // real traffic leaves the failed member now, not after the probe
+	defer u.fastSingle.Reset()
 
 	if next == nil {
 		log.Debugln("[rx] %s: test through %s failed, no other node to recheck", u.Name(), failed.Name())
 		return 0, false
 	}
 
-	budget := r.timeout
-	if deadline, ok := ctx.Deadline(); ok && deadline.After(trace.Start) {
-		budget = deadline.Sub(trace.Start) // the caller's own test timeout
-	}
 	rctx, cancel := recheckContext(ctx, budget)
 	defer cancel()
 	delay, ok := probe(rctx, next)
 	if !ok {
+		if !errors.Is(rctx.Err(), context.Canceled) { // a shutdown is no evidence against next
+			r.mu.Lock()
+			r.suspect[next] = time.Now()
+			r.mu.Unlock()
+		}
 		log.Debugln("[rx] %s: test through %s failed, recheck through %s failed too", u.Name(), failed.Name(), next.Name())
 		return 0, false
 	}
 
+	// publish success only for a route the group will really use
+	proxies := u.GetProxies(false)
 	r.mu.Lock()
-	r.committed, r.committedAt = next, time.Now()
+	usable := rxIsMember(next, proxies) && next.AliveForTestUrl(u.testUrl) &&
+		!r.isSuspectLocked(next, u.testUrl, time.Now()) && !rxPinActive(u, proxies)
+	if usable {
+		r.committed, r.committedAt = next, time.Now()
+	}
 	r.mu.Unlock()
+	if !usable {
+		log.Debugln("[rx] %s: recheck through %s passed but it is no longer usable", u.Name(), next.Name())
+		return 0, false
+	}
 	log.Infoln("[rx] %s: test through %s failed, recheck through %s ok (%d ms)", u.Name(), failed.Name(), next.Name(), delay)
 	return delay, true
 }

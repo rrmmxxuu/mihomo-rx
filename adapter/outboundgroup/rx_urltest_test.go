@@ -31,7 +31,8 @@ type rxFakeProxy struct {
 	testDelay uint16 // result of URLTest; 0 = fail
 	tests     int
 	testCtx   context.Context
-	block     bool // URLTest waits for ctx.Done()
+	block     bool   // URLTest waits for ctx.Done()
+	onProbe   func() // runs inside the fake probe, before it answers
 }
 
 func (p *rxFakeProxy) Name() string                   { return p.name }
@@ -105,11 +106,27 @@ func rxNode(name string, delays ...uint16) *rxFakeProxy {
 
 type rxFakeProvider struct {
 	P.ProxyProvider
+	mu      sync.Mutex
 	proxies []C.Proxy
+	version uint32
 }
 
-func (p *rxFakeProvider) Proxies() []C.Proxy         { return p.proxies }
-func (p *rxFakeProvider) Version() uint32            { return 1 }
+func (p *rxFakeProvider) Proxies() []C.Proxy {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]C.Proxy(nil), p.proxies...)
+}
+func (p *rxFakeProvider) Version() uint32 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.version
+}
+func (p *rxFakeProvider) set(proxies ...C.Proxy) {
+	p.mu.Lock()
+	p.proxies = proxies
+	p.version++
+	p.mu.Unlock()
+}
 func (p *rxFakeProvider) Touch()                     {}
 func (p *rxFakeProvider) VehicleType() P.VehicleType { return P.Compatible }
 func (p *rxFakeProvider) Name() string               { return "fake" }
@@ -121,7 +138,7 @@ func rxGroup(t *testing.T, opt URLTestOption, nodes ...*rxFakeProxy) *URLTest {
 		proxies[i] = n
 	}
 	g, err := NewURLTest(GroupCommonOption{Name: "g", URL: rxTestURL, TestTimeout: 200},
-		opt, rxNode("COMPATIBLE"), []P.ProxyProvider{&rxFakeProvider{proxies: proxies}})
+		opt, rxNode("COMPATIBLE"), []P.ProxyProvider{&rxFakeProvider{proxies: proxies, version: 1}})
 	require.NoError(t, err)
 	return g
 }
@@ -227,8 +244,11 @@ func rxProbe(ctx context.Context, p C.Proxy) (uint16, bool) {
 	n.mu.Lock()
 	n.tests++
 	n.testCtx = ctx
-	block, delay := n.block, n.testDelay
+	block, delay, hook := n.block, n.testDelay, n.onProbe
 	n.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	if block {
 		<-ctx.Done()
 		return 0, false
@@ -446,6 +466,120 @@ func TestRXConcurrentSelectionAndRecheck(t *testing.T) {
 				nodes[k%3].add(uint16(10 + k%7))
 			}
 		}(i)
+	}
+	wg.Wait()
+}
+
+func rxProvider(g *URLTest) *rxFakeProvider { return g.providers[0].(*rxFakeProvider) }
+
+func rxIsSuspect(g *URLTest, p C.Proxy) bool {
+	g.rx.mu.Lock()
+	defer g.rx.mu.Unlock()
+	_, ok := g.rx.suspect[p]
+	return ok
+}
+
+// Round 2: the verified node must still be usable when the success is published.
+func TestRXRecheckRejectsANodeThatChangedDuringTheProbe(t *testing.T) {
+	cases := map[string]func(g *URLTest, a, b, c *rxFakeProxy){
+		"removed":  func(g *URLTest, a, b, c *rxFakeProxy) { rxProvider(g).set(a, c) },
+		"replaced": func(g *URLTest, a, b, c *rxFakeProxy) { rxProvider(g).set(a, rxNode("b", 0), c) },
+		"dead":     func(g *URLTest, a, b, c *rxFakeProxy) { b.add(0) },
+		"pinned":   func(g *URLTest, a, b, c *rxFakeProxy) { g.selected = "c" },
+	}
+	for name, change := range cases {
+		t.Run(name, func(t *testing.T) {
+			a, b, c := rxNode("a", 10), rxNode("b", 20), rxNode("c", 30)
+			b.testDelay = 20
+			g := rxGroup(t, URLTestOption{Recheck: true}, a, b, c)
+			b.onProbe = func() { change(g, a, b, c) }
+			_, ok := rxRecheck(g, context.Background(), a)
+			assert.False(t, ok)
+			g.rx.mu.Lock()
+			assert.Nil(t, g.rx.committed)
+			g.rx.mu.Unlock()
+		})
+	}
+}
+
+func TestRXRecheckSkipsWhenTheCallerGaveNoTime(t *testing.T) {
+	a, b := rxNode("a", 10), rxNode("b", 20)
+	b.testDelay = 20
+	g := rxGroup(t, URLTestOption{Recheck: true}, a, b)
+	parent, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Millisecond))
+	defer cancel()
+	ctx, trace := C.WithURLTestTrace(parent) // trace starts after the deadline
+	trace.Record(g, a)
+	_, ok := g.RecheckURLTest(ctx, trace, rxProbe)
+	assert.False(t, ok)
+	assert.Equal(t, 0, b.tests)
+}
+
+// Round 2: a stale better-scoring node must not shield the committed node from a fresh one.
+func TestRXCommittedNodeYieldsToFreshEvidenceOnly(t *testing.T) {
+	a3, b3, c3, d3 := rxNode("a", 10), rxNode("b", 100), rxNode("c", 30), rxNode("d", 200)
+	g3 := rxGroup(t, URLTestOption{Recheck: true}, a3, b3, c3, d3)
+	g3.rx.mu.Lock()
+	g3.rx.committed, g3.rx.committedAt = b3, time.Now()
+	g3.rx.mu.Unlock()
+	time.Sleep(2 * time.Millisecond)
+	assert.Equal(t, "b", g3.fast(false).Name(), "stale c (30) does not displace committed b (100)")
+	d3.add(40) // fresh d
+	g3.fastSingle.Reset()
+	assert.Equal(t, "d", g3.fast(false).Name(), "fresh d (40) displaces b even though stale c scores better")
+}
+
+// Round 2: a failed recheck candidate is quarantined like the failed member.
+func TestRXFailedRecheckCandidateIsQuarantined(t *testing.T) {
+	a, b, c := rxNode("a", 10), rxNode("b", 20), rxNode("c", 30)
+	g := rxGroup(t, URLTestOption{Recheck: true}, a, b, c) // b's probe fails
+	require.Equal(t, "a", g.fast(false).Name())
+	_, ok := rxRecheck(g, context.Background(), a)
+	require.False(t, ok)
+	assert.True(t, rxIsSuspect(g, a))
+	assert.True(t, rxIsSuspect(g, b))
+	assert.Equal(t, "c", g.fast(false).Name())
+}
+
+func TestRXSuspectsOfRemovedMembersAreDropped(t *testing.T) {
+	a, b := rxNode("a", 10), rxNode("b", 20)
+	g := rxGroup(t, URLTestOption{Recheck: true}, a, b)
+	_, _ = rxRecheck(g, context.Background(), a)
+	require.True(t, rxIsSuspect(g, a))
+	rxProvider(g).set(rxNode("a", 10), b) // provider refresh replaces a
+	g.fastSingle.Reset()
+	_ = g.fast(false)
+	assert.False(t, rxIsSuspect(g, a))
+}
+
+// Round 2: the pin branch runs under the rx lock too (run with -race).
+func TestRXConcurrentPinAndRecheck(t *testing.T) {
+	a, b, c := rxNode("a", 10), rxNode("b", 0), rxNode("c", 30)
+	c.testDelay = 30
+	g := rxGroup(t, URLTestOption{Recheck: true}, a, b, c)
+	g.selected = "b" // pinned b is dead, so automatic selection runs
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			for k := 0; k < 200; k++ {
+				g.fastSingle.Reset()
+				_ = g.fast(true)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for k := 0; k < 50; k++ {
+				_, _ = rxRecheck(g, context.Background(), a)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for k := 0; k < 100; k++ {
+				b.add(uint16(k % 2 * 25)) // the pinned member flaps
+			}
+		}()
 	}
 	wg.Wait()
 }

@@ -53,6 +53,8 @@ func (p *Proxy) rxRecheck(ctx context.Context, url string, expectedStatus utils.
 // rxProbe is Proxy.URLTest's measurement through another proxy, without recording it
 // in any history: the result belongs to this one recheck only.
 func rxProbe(ctx context.Context, through C.Proxy, url string, expectedStatus utils.IntRanges[uint16]) (uint16, bool) {
+	unifiedDelay := UnifiedDelay.Load() // snapshot before dialing, as Proxy.URLTest does
+
 	addr, err := urlToMetadata(url)
 	if err != nil {
 		return 0, false
@@ -103,7 +105,7 @@ func rxProbe(ctx context.Context, through C.Proxy, url string, expectedStatus ut
 	}
 	_ = resp.Body.Close()
 
-	if UnifiedDelay.Load() {
+	if unifiedDelay {
 		second := time.Now()
 		if secondResp, err := client.Do(req); err == nil {
 			resp = secondResp

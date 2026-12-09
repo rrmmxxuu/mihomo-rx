@@ -63,8 +63,8 @@ func (u *URLTest) ForceSet(name string) {
 // DialContext implements C.ProxyAdapter
 func (u *URLTest) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Conn, err error) {
 	proxy := u.fast(true)
-	rxRecordAttempt(ctx, u, proxy) // mihomo-rx
-	c, err = proxy.DialContext(ctx, metadata)
+	rxRecordAttempt(ctx, u, proxy)                 // mihomo-rx
+	c, err = u.rxDialPrimary(ctx, metadata, proxy) // mihomo-rx: proxy.DialContext, with a budget under failover
 	if err == nil {
 		c.AppendToChains(u)
 	} else {

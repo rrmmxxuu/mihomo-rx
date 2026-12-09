@@ -34,7 +34,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout rx
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: rx
           fetch-depth: 0
@@ -92,7 +92,7 @@ jobs:
 
       - name: Setup Go
         if: steps.rel.outputs.skip != 'true'
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: "1.26"
           check-latest: true
@@ -173,7 +173,7 @@ jobs:
     runs-on: ubuntu-latest
     if: github.event_name == 'schedule'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: rx-ci
       - name: Empty commit when rx-ci is older than 50 days

@@ -54,6 +54,9 @@ const (
 	rxRealFailWindow         = 10 * time.Minute
 	rxRealFailDedup          = 5 * time.Second // one incident, however many connections saw it
 	rxMaxRealFails           = rxMaxScoreWindow
+	rxCascadeMembers         = 3 // distinct members blamed within the window = widespread
+	rxCascadeWindow          = 60 * time.Second
+	rxCascadeHold            = 60 * time.Second
 )
 
 var errRXNoAlternative = errors.New("no other member")
@@ -107,9 +110,34 @@ func (r *rxURLTest) pruneRealFailsLocked(proxies []C.Proxy, now time.Time) {
 // charge blames p for a failure another member proved: selection leaves p at once
 // (suspect until its next own sample) and its score carries the failure for 10 minutes.
 // Connections still waiting for p's first byte retry now.
+//
+// Cascade guard: when blame would hit rxCascadeMembers distinct members within
+// rxCascadeWindow, the problem is not the members (a cross-border slowdown, the
+// destination network): the blame of that window is taken back and nothing is blamed
+// for rxCascadeHold. Retrying connections through other members goes on meanwhile.
 func (r *rxURLTest) charge(u *URLTest, p C.Proxy) {
 	now := time.Now()
 	r.mu.Lock()
+	if now.Before(r.guardUntil) {
+		r.mu.Unlock()
+		log.Debugln("[rx] %s: %s not blamed: widespread problem", u.Name(), p.Name())
+		return
+	}
+	for q, t := range r.charged {
+		if now.Sub(t) > rxCascadeWindow {
+			delete(r.charged, q)
+		}
+	}
+	r.charged[p] = now
+	if n := len(r.charged); n >= rxCascadeMembers {
+		r.guardUntil = now.Add(rxCascadeHold)
+		r.unchargeLocked(now.Add(-rxCascadeWindow))
+		r.mu.Unlock()
+		u.fastSingle.Reset()
+		log.Infoln("[rx] %s: %d members failed within %ds: widespread problem, no penalty",
+			u.Name(), n, int(rxCascadeWindow.Seconds()))
+		return
+	}
 	r.suspect[p] = now
 	if r.committed == p {
 		r.committed = nil
@@ -136,6 +164,29 @@ func (r *rxURLTest) charge(u *URLTest, p C.Proxy) {
 	}
 	if len(waiting) > 0 {
 		log.Infoln("[rx] %s: %s proven bad, %d waiting connection(s) retry now", u.Name(), p.Name(), len(waiting))
+	}
+}
+
+// unchargeLocked takes back the blame given since: the real failures from then on and
+// the suspect marks a charge set (marks from a recheck are kept).
+func (r *rxURLTest) unchargeLocked(since time.Time) {
+	for q, t := range r.charged {
+		if mark, ok := r.suspect[q]; ok && mark.Equal(t) {
+			delete(r.suspect, q)
+		}
+		delete(r.charged, q)
+	}
+	for q, fails := range r.realFails {
+		i := len(fails)
+		for i > 0 && !fails[i-1].Before(since) {
+			i--
+		}
+		switch {
+		case i == 0:
+			delete(r.realFails, q)
+		case i < len(fails):
+			r.realFails[q] = append([]time.Time(nil), fails[:i]...)
+		}
 	}
 }
 
@@ -288,18 +339,6 @@ func (u *URLTest) rxFailoverDial(ctx context.Context, metadata *C.Metadata, prox
 	if err == nil {
 		return newRXFailoverConn(ctx, u, proxy, metadata, c, rxFoIdle, nil, ""), nil
 	}
-	// late returns the member's own late connection when the other member failed
-	late := func() (C.Conn, error) {
-		if !isSlow {
-			return c, err
-		}
-		pc, perr := slow.wait(ctx)
-		if perr != nil {
-			return nil, perr
-		}
-		pc.AppendToChains(u)
-		return newRXFailoverConn(ctx, u, proxy, metadata, pc, rxFoIdle, nil, ""), nil
-	}
 	if ctx.Err() != nil {
 		if isSlow {
 			slow.abandon()
@@ -308,29 +347,123 @@ func (u *URLTest) rxFailoverDial(ctx context.Context, metadata *C.Metadata, prox
 	}
 	alt := u.rx.pickAlt(u, proxy, false)
 	if alt == nil {
-		return late()
+		if isSlow {
+			return u.rxLateDial(ctx, metadata, proxy, slow)
+		}
+		return c, err
 	}
+	if isSlow {
+		return u.rxRaceDial(ctx, metadata, proxy, alt, slow)
+	}
+
+	// a dial error before the budget: a refusal or reset proves the member broken
+	// whenever the other member answers; a timeout of its own only when the other
+	// member does better within the member's T
 	reason := fmt.Sprintf("dial failed (%v)", err)
-	m := metadata
-	if isSlow { // the member's dial still uses metadata
-		reason = err.Error()
-		mc := *metadata
-		m = &mc
+	var proofIn time.Duration
+	if rxIsTimeout(err) {
+		proofIn = u.rx.replyTimeout(proxy, u.testUrl)
 	}
-	ac, aerr := alt.DialContext(ctx, m)
+	start := time.Now()
+	ac, aerr := alt.DialContext(ctx, metadata)
 	if aerr != nil {
 		if ctx.Err() == nil {
 			log.Infoln("[rx] %s: %s %s (%s), %s failed too: destination problem, no penalty",
 				u.Name(), proxy.Name(), reason, metadata.RemoteAddress(), alt.Name())
 		}
-		return late()
-	}
-	if isSlow {
-		slow.abandon()
+		return c, err
 	}
 	ac.AppendToChains(u)
-	// blame proxy once alt has answered
-	return newRXFailoverConn(ctx, u, proxy, metadata, ac, rxFoAlt, alt, reason), nil
+	return u.rxAltConn(ctx, metadata, proxy, alt, ac, reason, start, proofIn), nil
+}
+
+// rxAltConn wraps a connection through alt dialed instead of proxy; proxy is blamed when
+// alt's first byte comes within proofIn of start (any time when proofIn is 0).
+func (u *URLTest) rxAltConn(ctx context.Context, metadata *C.Metadata, proxy, alt C.Proxy, ac C.Conn, reason string, start time.Time, proofIn time.Duration) C.Conn {
+	fc := newRXFailoverConn(ctx, u, proxy, metadata, ac, rxFoAlt, alt, reason)
+	fc.altSince, fc.proofIn = start, proofIn
+	return fc
+}
+
+// rxLateDial waits for the member's own slow dial.
+func (u *URLTest) rxLateDial(ctx context.Context, metadata *C.Metadata, proxy C.Proxy, slow *rxSlowDial) (C.Conn, error) {
+	pc, perr := slow.wait(ctx)
+	if perr != nil {
+		return nil, perr
+	}
+	pc.AppendToChains(u)
+	return newRXFailoverConn(ctx, u, proxy, metadata, pc, rxFoIdle, nil, ""), nil
+}
+
+// rxRaceDial dials alt while the member's slow dial goes on; the first connection wins.
+// The member is blamed only if alt connects and answers within the member's budget,
+// counted from the start of alt's dial: in a general slowdown both are slow.
+func (u *URLTest) rxRaceDial(ctx context.Context, metadata *C.Metadata, proxy, alt C.Proxy, slow *rxSlowDial) (C.Conn, error) {
+	reason := slow.Error()
+	mc := *metadata // the member's dial still uses metadata
+	start := time.Now()
+	altResult := make(chan rxDialResult, 1)
+	go func() {
+		ac, aerr := alt.DialContext(ctx, &mc)
+		altResult <- rxDialResult{ac, aerr}
+	}()
+	abandonAlt := func() {
+		go func() {
+			if r := <-altResult; r.err == nil && r.conn != nil {
+				_ = r.conn.Close()
+			}
+		}()
+	}
+	failedToo := func(aerr error) {
+		if ctx.Err() == nil {
+			log.Infoln("[rx] %s: %s %s (%s), %s failed too (%v): destination problem, no penalty",
+				u.Name(), proxy.Name(), reason, metadata.RemoteAddress(), alt.Name(), aerr)
+		}
+	}
+
+	select {
+	case r := <-slow.result:
+		if r.err == nil { // the member connected first after all
+			abandonAlt()
+			log.Debugln("[rx] %s: %s %s (%s) but connected before %s, kept",
+				u.Name(), proxy.Name(), reason, metadata.RemoteAddress(), alt.Name())
+			r.conn.AppendToChains(u)
+			return newRXFailoverConn(ctx, u, proxy, metadata, r.conn, rxFoIdle, nil, ""), nil
+		}
+		var ar rxDialResult
+		select { // the member failed: alt is all that is left
+		case ar = <-altResult:
+		case <-ctx.Done():
+			abandonAlt()
+			return nil, r.err
+		}
+		if ar.err != nil {
+			failedToo(ar.err)
+			return nil, r.err
+		}
+		ar.conn.AppendToChains(u)
+		return u.rxAltConn(ctx, metadata, proxy, alt, ar.conn, fmt.Sprintf("%s, then failed (%v)", reason, r.err), start, slow.budget), nil
+	case ar := <-altResult:
+		if ar.err != nil {
+			failedToo(ar.err)
+			return u.rxLateDial(ctx, metadata, proxy, slow)
+		}
+		slow.abandon()
+		ar.conn.AppendToChains(u)
+		return u.rxAltConn(ctx, metadata, proxy, alt, ar.conn, reason, start, slow.budget), nil
+	case <-ctx.Done():
+		slow.abandon()
+		abandonAlt()
+		return nil, ctx.Err()
+	}
+}
+
+func rxIsTimeout(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 // rxFailoverListen runs at the end of URLTest.ListenPacketContext: UDP gets dial retry
@@ -732,8 +865,8 @@ func (c *rxFailoverConn) gotData(gen uint32) bool {
 			log.Infoln("[rx] %s: %s %s (%s), retried via %s: ok", c.u.Name(), c.primary.Name(), reason, c.dest(), alt.Name())
 			c.u.rx.charge(c.u, c.primary)
 		} else {
-			log.Infoln("[rx] %s: %s %s (%s), %s answered late: slow destination, no penalty",
-				c.u.Name(), c.primary.Name(), reason, c.dest(), alt.Name())
+			log.Infoln("[rx] %s: %s %s (%s), %s slow too (%dms): no penalty",
+				c.u.Name(), c.primary.Name(), reason, c.dest(), alt.Name(), time.Since(c.altSince).Milliseconds())
 		}
 		return true
 	}

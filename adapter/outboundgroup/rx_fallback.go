@@ -34,7 +34,7 @@ func rxFallbackReason(f *Fallback, old, name string) string {
 			if f.selected == name {
 				return "pinned"
 			}
-			return old + " is back or earlier in order"
+			return name + " is back or earlier in order"
 		case old:
 			if !p.AliveForTestUrl(f.testUrl) {
 				return old + " failed its test"

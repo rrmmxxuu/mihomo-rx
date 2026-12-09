@@ -867,13 +867,13 @@ func TestRXFailoverHangingDial(t *testing.T) {
 		}, 100)
 		b := rxFoNodeOf("b", rxDialTo(ok), 200)
 		g := rxFoGroup(t, rxFoOpt, a, b)
-		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
 		defer cancel()
 		start := time.Now()
 		c, err := g.DialContext(ctx, rxMeta(t))
 		require.NoError(t, err)
 		defer c.Close()
-		assert.Less(t, time.Since(start), 150*time.Millisecond, "a gets half the time at most")
+		assert.Less(t, time.Since(start), 600*time.Millisecond, "a gets half the time at most")
 		assert.Equal(t, int32(1), b.dials.Load())
 		assert.False(t, rxIsSuspect(g, a), "no blame before b answered")
 		got, err := rxExchange(t, c, 2*time.Second)
@@ -992,4 +992,163 @@ func TestRXFailoverRaceWithPipes(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "working primary", string(reply))
 	assert.Equal(t, 0, rxRealFails(g, a))
+}
+
+func rxHang(ctx context.Context, _ int32) (net.Conn, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func rxAfter(d time.Duration, dial func(ctx context.Context, k int32) (net.Conn, error)) func(ctx context.Context, k int32) (net.Conn, error) {
+	return func(ctx context.Context, k int32) (net.Conn, error) {
+		time.Sleep(d)
+		return dial(ctx, k)
+	}
+}
+
+// Real-log case: in a general slowdown every first member overran its budget and every
+// other member "succeeded" later, blaming the members one after another. The other
+// member must do better within the same budget to blame the first.
+func TestRXFailoverDialBlameIsFair(t *testing.T) {
+	ok := rxServe(t, rxEchoAfter(0))
+	slowReply := rxServe(t, rxEchoAfter(800*time.Millisecond)) // over T = 500 ms
+	exchange := func(t *testing.T, g *URLTest) C.Conn {
+		c, err := g.DialContext(context.Background(), rxMeta(t))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = c.Close() })
+		got, err := rxExchange(t, c, 3*time.Second)
+		require.NoError(t, err)
+		assert.Equal(t, rxHello, got)
+		return c
+	}
+	settle := func() { time.Sleep(50 * time.Millisecond) } // a blame would follow the reply
+
+	t.Run("other member slow too", func(t *testing.T) {
+		a := rxFoNodeOf("a", rxHang, 100)
+		b := rxFoNodeOf("b", rxAfter(700*time.Millisecond, rxDialTo(ok)), 200)
+		g := rxFoGroup(t, rxFoOpt, a, b)
+		c := exchange(t, g)
+		assert.Equal(t, C.Chain{"b", "g"}, c.Chains())
+		settle()
+		assert.Equal(t, 0, rxRealFails(g, a))
+		assert.False(t, rxIsSuspect(g, a))
+	})
+	t.Run("other member answers within the budget", func(t *testing.T) {
+		a := rxFoNodeOf("a", rxHang, 100)
+		b := rxFoNodeOf("b", rxDialTo(ok), 200)
+		g := rxFoGroup(t, rxFoOpt, a, b)
+		exchange(t, g)
+		assert.Equal(t, 1, rxRealFails(g, a))
+	})
+	t.Run("late first member connects first", func(t *testing.T) {
+		var bConn atomic.Pointer[trackedConn]
+		a := rxFoNodeOf("a", rxAfter(700*time.Millisecond, rxDialTo(ok)), 100)
+		b := rxFoNodeOf("b", rxAfter(1500*time.Millisecond, func(ctx context.Context, k int32) (net.Conn, error) {
+			nc, err := rxDialTo(ok)(context.Background(), k)
+			if err != nil {
+				return nil, err
+			}
+			tc := &trackedConn{Conn: nc}
+			bConn.Store(tc)
+			return tc, nil
+		}), 200)
+		g := rxFoGroup(t, rxFoOpt, a, b)
+		start := time.Now()
+		c := exchange(t, g)
+		assert.Less(t, time.Since(start), 1300*time.Millisecond)
+		assert.Equal(t, C.Chain{"a", "g"}, c.Chains())
+		assert.Equal(t, int32(1), b.dials.Load())
+		assert.Eventually(t, func() bool { tc := bConn.Load(); return tc != nil && tc.closed.Load() },
+			3*time.Second, 10*time.Millisecond, "the losing dial is closed")
+		assert.Equal(t, 0, rxRealFails(g, a))
+	})
+	t.Run("refused: blamed whenever the other answers", func(t *testing.T) {
+		a := rxFoNodeOf("a", rxRefuse, 100)
+		b := rxFoNodeOf("b", rxDialTo(slowReply), 200)
+		g := rxFoGroup(t, rxFoOpt, a, b)
+		exchange(t, g)
+		assert.Equal(t, 1, rxRealFails(g, a))
+	})
+	timeoutErr := func(context.Context, int32) (net.Conn, error) {
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
+	}
+	t.Run("own timeout: other member slow too", func(t *testing.T) {
+		a := rxFoNodeOf("a", timeoutErr, 100)
+		b := rxFoNodeOf("b", rxDialTo(slowReply), 200)
+		g := rxFoGroup(t, rxFoOpt, a, b)
+		exchange(t, g)
+		settle()
+		assert.Equal(t, 0, rxRealFails(g, a))
+	})
+	t.Run("own timeout: other member answers within T", func(t *testing.T) {
+		a := rxFoNodeOf("a", timeoutErr, 100)
+		b := rxFoNodeOf("b", rxDialTo(ok), 200)
+		g := rxFoGroup(t, rxFoOpt, a, b)
+		exchange(t, g)
+		assert.Equal(t, 1, rxRealFails(g, a))
+	})
+}
+
+// Real-log case: blame hitting several members within a minute is a widespread
+// problem: the blame is taken back and suspended, failover itself goes on.
+func TestRXCascadeGuard(t *testing.T) {
+	ok := rxServe(t, rxEchoAfter(0))
+	a := rxFoNodeOf("a", rxRefuse, 100)
+	b := rxFoNodeOf("b", rxDialTo(ok), 110)
+	c := rxFoNodeOf("c", rxDialTo(ok), 120)
+	d := rxFoNodeOf("d", rxDialTo(ok), 130)
+	e := rxFoNodeOf("e", rxDialTo(ok), 140)
+	g := rxFoGroup(t, rxFoOpt, a, b, c, d, e)
+	r := g.rx
+	earlier := time.Now().Add(-time.Second)
+	r.mu.Lock()
+	r.suspect[e] = earlier // e.g. from a recheck
+	r.mu.Unlock()
+
+	r.charge(g, a)
+	r.charge(g, b)
+	assert.True(t, rxIsSuspect(g, a))
+	assert.True(t, rxIsSuspect(g, b))
+	assert.Equal(t, 1, rxRealFails(g, b))
+
+	r.charge(g, c) // third distinct member within 60 s
+	for _, p := range []C.Proxy{a, b, c} {
+		assert.False(t, rxIsSuspect(g, p), p.Name())
+		assert.Equal(t, 0, rxRealFails(g, p), p.Name())
+	}
+	assert.True(t, rxIsSuspect(g, e), "a mark from a recheck stays")
+	r.charge(g, d) // held
+	assert.False(t, rxIsSuspect(g, d))
+	assert.Equal(t, 0, rxRealFails(g, d))
+	assert.Equal(t, "a", g.fast(false).Name(), "selection is back to the best member")
+
+	// failover still works during the hold, without blame
+	conn, err := g.DialContext(context.Background(), rxMeta(t))
+	require.NoError(t, err)
+	defer conn.Close()
+	got, err := rxExchange(t, conn, 2*time.Second)
+	require.NoError(t, err)
+	assert.Equal(t, rxHello, got)
+	assert.Equal(t, int32(1), a.dials.Load())
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, 0, rxRealFails(g, a))
+
+	// after the hold, blame works again; old charges outside the window do not count
+	r.mu.Lock()
+	r.guardUntil = time.Time{}
+	r.charged = map[C.Proxy]time.Time{b: time.Now().Add(-2 * time.Minute), c: time.Now().Add(-2 * time.Minute)}
+	r.mu.Unlock()
+	r.charge(g, a)
+	assert.True(t, rxIsSuspect(g, a))
+	assert.Equal(t, 1, rxRealFails(g, a))
+}
+
+func TestRXFallbackReasonNamesTheNewMember(t *testing.T) {
+	x, y := rxNode("x", 100), rxNode("y", 100)
+	f, err := NewFallback(GroupCommonOption{Name: "fb", URL: rxTestURL}, FallbackOption{}, rxNode("COMPATIBLE"),
+		[]P.ProxyProvider{&rxFakeProvider{proxies: []C.Proxy{x, y}, version: 1}})
+	require.NoError(t, err)
+	assert.Equal(t, "x is back or earlier in order", rxFallbackReason(f, "y", "x"))
+	x.add(0)
+	assert.Equal(t, "x failed its test", rxFallbackReason(f, "x", "y"))
 }

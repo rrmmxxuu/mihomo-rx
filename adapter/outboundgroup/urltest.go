@@ -109,6 +109,9 @@ func (u *URLTest) healthCheck() {
 func (u *URLTest) fast(touch bool) C.Proxy {
 	elm, _, shared := u.fastSingle.Do(func() (C.Proxy, error) {
 		proxies := u.GetProxies(touch)
+		if u.rx != nil { // mihomo-rx: pin and automatic choice under the rx lock
+			return u.rx.selectFast(u, proxies), nil
+		}
 		if u.selected != "" {
 			for _, proxy := range proxies {
 				if !proxy.AliveForTestUrl(u.testUrl) {
@@ -119,10 +122,6 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 					return proxy, nil
 				}
 			}
-		}
-
-		if u.rx != nil { // mihomo-rx
-			return u.rx.selectFast(u, proxies), nil
 		}
 
 		fast := proxies[0]

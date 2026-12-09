@@ -16,6 +16,10 @@ import (
 
 type URLTestOption struct {
 	Tolerance uint16 `group:"tolerance,omitempty"`
+	// mihomo-rx
+	ScoreWindow int  `group:"score-window,omitempty"`
+	FailPenalty int  `group:"fail-penalty,omitempty"`
+	Recheck     bool `group:"recheck,omitempty"`
 }
 
 type URLTest struct {
@@ -27,6 +31,7 @@ type URLTest struct {
 	disableUDP     bool
 	fastNode       C.Proxy
 	fastSingle     *singledo.Single[C.Proxy]
+	rx             *rxURLTest // mihomo-rx, nil when the rx options are unset
 }
 
 func (u *URLTest) Now() string {
@@ -113,6 +118,11 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 					return proxy, nil
 				}
 			}
+		}
+
+		if u.rx != nil { // mihomo-rx
+			u.fastNode = u.rx.selectFast(u.testUrl, u.tolerance, proxies, u.fastNode)
+			return u.fastNode, nil
 		}
 
 		fast := proxies[0]
@@ -216,6 +226,7 @@ func NewURLTest(option GroupCommonOption, urlTestOption URLTestOption, emptyFall
 		expectedStatus: option.ExpectedStatus,
 		tolerance:      urlTestOption.Tolerance,
 	}
+	urlTest.rx = newRXURLTest(urlTestOption, urlTest.testTimeout) // mihomo-rx
 
 	return urlTest, nil
 }

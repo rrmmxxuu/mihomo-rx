@@ -1,9 +1,10 @@
-# Rebase the rx patch onto the newest upstream stable tag, test, build linux-amd64, release.
+# Rebase the rx patch onto the newest upstream stable tag, test, build, release.
 #
 # Branches: rx = upstream stable tag + patch commits; rx-ci (default) = this workflow.
 # Releases: rx-v<upstream>.<n>; assets mihomo-linux-amd64-compatible-<tag>.gz (the name
 # clash-for-linux builds from MIHOMO_DOWNLOAD_BASE + MIHOMO_VERSION) and
-# mihomo-linux-amd64-v3-<tag>.gz (OpenClash update-mihomo-core).
+# mihomo-linux-amd64-v3-<tag>.gz (OpenClash update-mihomo-core, workstation),
+# mihomo-windows-amd64-v3-<tag>.zip (Clash Party sidecar) and mihomo-darwin-arm64-<tag>.gz.
 name: sync
 
 on:
@@ -103,27 +104,32 @@ jobs:
           go vet ./adapter/... ./constant/...
           go test -race -count=1 ./adapter/... ./constant/...
 
-      - name: Build linux-amd64 (v1 compatible + v3)
+      - name: Build (linux-amd64 v1+v3, windows-amd64-v3, darwin-arm64)
         if: steps.rel.outputs.skip != 'true'
         env:
           CGO_ENABLED: "0"
-          GOOS: linux
-          GOARCH: amd64
         run: |
           set -euo pipefail
           VERSION="${{ steps.rel.outputs.version }}"
           TAG="${{ steps.rel.outputs.tag }}"
           BUILDTIME=$(date -u)
-          # v1 = clash-for-linux "compatible" name; v3 = OpenClash update-mihomo-core
-          for level in v1 v3; do
-            GOAMD64=$level go build -tags with_gvisor -trimpath \
-              -ldflags "-X 'github.com/metacubex/mihomo/constant.Version=${VERSION}' -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILDTIME}' -w -s -buildid=" \
-              -o mihomo-$level .
-          done
+          LDFLAGS="-X 'github.com/metacubex/mihomo/constant.Version=${VERSION}' -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILDTIME}' -w -s -buildid="
+          build() { # GOOS GOARCH GOAMD64 output
+            GOOS=$1 GOARCH=$2 GOAMD64=$3 go build -tags with_gvisor -trimpath -ldflags "$LDFLAGS" -o "$4" .
+          }
+          # v1 = clash-for-linux "compatible" name; v3 = OpenClash update-mihomo-core / workstation
+          build linux amd64 v1 mihomo-v1
+          build linux amd64 v3 mihomo-v3
+          # Clash Party sidecar (replace mihomo-alpha.exe)
+          build windows amd64 v3 mihomo.exe
+          # Apple Silicon (Go ad-hoc signs darwin/arm64 binaries itself)
+          build darwin arm64 "" mihomo-darwin
           ./mihomo-v1 -v
           gzip -c mihomo-v1 > "mihomo-linux-amd64-compatible-${TAG}.gz"
           gzip -c mihomo-v3 > "mihomo-linux-amd64-v3-${TAG}.gz"
-          sha256sum mihomo-linux-amd64-*-"${TAG}".gz > "sha256sums-${TAG}.txt"
+          zip -j -9 "mihomo-windows-amd64-v3-${TAG}.zip" mihomo.exe
+          gzip -c mihomo-darwin > "mihomo-darwin-arm64-${TAG}.gz"
+          sha256sum mihomo-*-"${TAG}".gz mihomo-*-"${TAG}".zip > "sha256sums-${TAG}.txt"
 
       - name: Push rx and release
         if: steps.rel.outputs.skip != 'true'
@@ -145,7 +151,7 @@ jobs:
             echo '```'
           } > notes.md
           gh release create "$tag" --title "$tag" --notes-file notes.md \
-            mihomo-linux-amd64-compatible-"$tag".gz mihomo-linux-amd64-v3-"$tag".gz sha256sums-"$tag".txt
+            mihomo-*-"$tag".gz mihomo-*-"$tag".zip sha256sums-"$tag".txt
 
       - name: Open an issue on failure
         if: failure()

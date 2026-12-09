@@ -62,7 +62,8 @@ const (
 	rxCascadeHold            = 60 * time.Second
 	rxTargetTTL              = 10 * time.Minute // per-target blame
 	rxMaxTargets             = 4096             // per group, oldest evicted
-	rxEscalateTargets        = 2                // failed targets that blame the member for the group
+	rxEscalateTargets        = 2                // failed domain targets that blame the member for the group
+	rxEscalateIPTargets      = 3                // failed targets, IP-only ones included, that do the same
 )
 
 var errRXNoAlternative = errors.New("no other member")
@@ -115,7 +116,8 @@ func (r *rxURLTest) pruneRealFailsLocked(proxies []C.Proxy, now time.Time) {
 
 // charge blames p for a failure another member proved for one connection to target.
 // The blame is for that target only: connections to it avoid p for 10 minutes. When p
-// has failed for rxEscalateTargets targets within that time (a broken entry hits a
+// has failed for rxEscalateTargets domain targets, or rxEscalateIPTargets targets counting
+// bare-IP ones (one app's own servers often span several /24s), within that time (a broken entry hits a
 // second target within seconds), or target is "" (a UDP listen, no destination
 // involved), p is blamed for the group: selection leaves it at once (suspect until its
 // next own sample) and its score carries a real failure for 10 minutes. Connections
@@ -136,11 +138,13 @@ func (r *rxURLTest) charge(u *URLTest, p C.Proxy, target string) {
 		return
 	}
 	group := target == ""
-	targets := 0
+	targets, escalated := 0, false
 	if !group {
 		r.markTargetLocked(target, p, now)
-		targets = r.failedTargetsLocked(p, now)
-		group = targets >= rxEscalateTargets
+		domains, ips := r.failedTargetsLocked(p, now)
+		targets = domains + ips
+		escalated = domains >= rxEscalateTargets || targets >= rxEscalateIPTargets
+		group = escalated
 	}
 	if group {
 		for q, t := range r.charged {
@@ -173,7 +177,7 @@ func (r *rxURLTest) charge(u *URLTest, p C.Proxy, target string) {
 	}
 	r.mu.Unlock()
 	switch {
-	case targets >= rxEscalateTargets:
+	case escalated:
 		log.Infoln("[rx] %s: %s failed for %d targets: avoiding it for the group", u.Name(), p.Name(), targets)
 	case !group:
 		log.Infoln("[rx] %s: %s failed for %s, avoiding it for that target", u.Name(), p.Name(), target)
@@ -225,15 +229,24 @@ func (r *rxURLTest) markTargetLocked(target string, p C.Proxy, now time.Time) {
 	members[p] = now
 }
 
-// failedTargetsLocked counts the targets p failed for in the last rxTargetTTL.
-func (r *rxURLTest) failedTargetsLocked(p C.Proxy, now time.Time) int {
-	n := 0
-	for _, members := range r.targetFails {
+// failedTargetsLocked counts the targets p failed for in the last rxTargetTTL: domains
+// and bare-IP prefixes (keys from rxPrefixKey) apart.
+func (r *rxURLTest) failedTargetsLocked(p C.Proxy, now time.Time) (domains, ips int) {
+	for target, members := range r.targetFails {
 		if at, ok := members[p]; ok && now.Sub(at) <= rxTargetTTL {
-			n++
+			if rxIsPrefixKey(target) {
+				ips++
+			} else {
+				domains++
+			}
 		}
 	}
-	return n
+	return domains, ips
+}
+
+// rxIsPrefixKey reports whether a target key is an IP prefix rather than a domain.
+func rxIsPrefixKey(target string) bool {
+	return strings.Contains(target, "/")
 }
 
 // targetBadLocked reports whether p failed for target in the last rxTargetTTL.

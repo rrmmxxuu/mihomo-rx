@@ -204,9 +204,9 @@ func TestRXFailoverE2E(t *testing.T) {
 				assert.Equal(t, []string{"hello", "hello"}, bodies)
 				assert.Less(t, time.Since(start), 2*time.Second)
 				assert.Equal(t, otherBefore+1, nOther.dials.Load())
-				require.Eventually(t, func() bool { return rxRealFails(g, first) == 1 }, time.Second, 5*time.Millisecond)
-				assert.True(t, rxIsSuspect(g, first))
-				assert.NotEqual(t, first.Name(), g.fast(false).Name())
+				rxBlamedForTarget(t, g, first, rxTargetKey(m))
+				assert.Equal(t, "127.0.0.0/24", rxTargetKey(m))
+				assert.Equal(t, first.Name(), g.fast(false).Name(), "one target does not move the group")
 			}
 			assert.Equal(t, tc.early, sawHandshake.Load(), "NeedHandshake reaches tunnel through the wrapper")
 			_ = client.Close()
@@ -216,8 +216,31 @@ func TestRXFailoverE2E(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("relay did not end after the client closed")
 			}
-			if tc.failover {
-				assert.Equal(t, 0, rxWaiting(g))
+			if !tc.failover {
+				return
+			}
+			assert.Equal(t, 0, rxWaiting(g))
+
+			// the next connection to that target goes straight to the other node
+			firstBefore, otherBefore := nFirst.dials.Load(), nOther.dials.Load()
+			client2, server2 := rxPair(t)
+			defer client2.Close()
+			done2 := make(chan error, 1)
+			go func() { done2 <- rxTunnel(g, m, server2, &sawHandshake) }()
+			start = time.Now()
+			bodies, err = rxGet(client2, 1)
+			require.NoError(t, err)
+			assert.Equal(t, []string{"hello"}, bodies)
+			assert.Less(t, time.Since(start), 400*time.Millisecond, "no wait for the 500 ms timer")
+			assert.Equal(t, firstBefore, nFirst.dials.Load(), "the blamed node is not dialed")
+			assert.Equal(t, otherBefore+1, nOther.dials.Load())
+			assert.Equal(t, first.Name(), g.fast(false).Name(), "the group's choice stays")
+			_ = client2.Close()
+			select {
+			case err := <-done2:
+				assert.NoError(t, err)
+			case <-time.After(3 * time.Second):
+				t.Fatal("relay did not end after the client closed")
 			}
 		})
 	}

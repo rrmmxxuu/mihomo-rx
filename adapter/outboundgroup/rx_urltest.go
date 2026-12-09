@@ -16,6 +16,7 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
@@ -218,9 +219,11 @@ func (r *rxURLTest) selectFast(u *URLTest, proxies []C.Proxy) C.Proxy {
 	testUrl := u.testUrl
 	r.sweepLocked(proxies, now)
 
+	prev := u.fastNode
 	if sel := u.selected; sel != "" {
 		for _, p := range proxies {
 			if p.Name() == sel && p.AliveForTestUrl(testUrl) {
+				r.logSwitch(u, prev, p, "pinned")
 				u.fastNode = p
 				return p
 			}
@@ -251,14 +254,15 @@ func (r *rxURLTest) selectFast(u *URLTest, proxies []C.Proxy) C.Proxy {
 	}
 
 	var res C.Proxy
+	reason := ""
 	switch {
 	case best == nil: // all dead: upstream falls back to the first member
-		res = proxies[0]
+		res, reason = proxies[0], "all members dead"
 	case r.missing(bestScore):
 		if currentOK {
 			res = current
 		} else {
-			res = proxies[0]
+			res, reason = proxies[0], "no member has a sample yet"
 		}
 	case currentOK && committed:
 		// only fresh evidence displaces a verified node
@@ -266,7 +270,7 @@ func (r *rxURLTest) selectFast(u *URLTest, proxies []C.Proxy) C.Proxy {
 			return p == current || suspect(p) || !rxLastSample(p, testUrl).After(r.committedAt)
 		})
 		if fresh != nil && !r.missing(freshScore) && r.score(current, testUrl) > freshScore+int64(u.tolerance) {
-			res = fresh
+			res, reason = fresh, "fresh sample beats the rechecked node"
 		} else {
 			res = current
 		}
@@ -274,13 +278,48 @@ func (r *rxURLTest) selectFast(u *URLTest, proxies []C.Proxy) C.Proxy {
 		res = current
 	default:
 		res = best
+		switch {
+		case current == nil:
+			reason = "current member gone"
+		case !current.AliveForTestUrl(testUrl):
+			reason = "current failed its test"
+		case r.isSuspectLocked(current, testUrl, now):
+			reason = "current failed a group test"
+		default:
+			reason = "better score beyond tolerance"
+		}
 	}
+	if committed && res == current && prev != current {
+		reason = "rechecked node"
+	}
+	r.logSwitch(u, prev, res, reason)
 
 	if r.committed != nil && res != r.committed {
 		r.committed = nil
 	}
 	u.fastNode = res
 	return res
+}
+
+// logSwitch logs a change of the group's node with the reason and both scores.
+func (r *rxURLTest) logSwitch(u *URLTest, prev, next C.Proxy, reason string) {
+	if prev == next || (prev != nil && next != nil && prev.Name() == next.Name()) {
+		return
+	}
+	if prev == nil {
+		log.Infoln("[rx] %s: using %s (score %s)", u.Name(), next.Name(), r.scoreText(next, u.testUrl))
+		return
+	}
+	log.Infoln("[rx] %s: %s -> %s (%s) score %s -> %s", u.Name(), prev.Name(), next.Name(), reason,
+		r.scoreText(prev, u.testUrl), r.scoreText(next, u.testUrl))
+}
+
+func (r *rxURLTest) scoreText(p C.Proxy, testUrl string) string {
+	s := r.score(p, testUrl)
+	if r.missing(s) {
+		return "-"
+	}
+	return strconv.FormatInt(s, 10)
 }
 
 // recheckContext gives the retest its own time budget, since the failed first test may
@@ -336,7 +375,7 @@ func (u *URLTest) RecheckURLTest(ctx context.Context, trace *C.URLTestTrace, pro
 	defer u.fastSingle.Reset()
 
 	if next == nil {
-		log.Debugln("[rx] %s: test through %s failed, no other node to recheck", u.Name(), failed.Name())
+		log.Infoln("[rx] %s: test through %s failed, no other node to recheck", u.Name(), failed.Name())
 		return 0, false
 	}
 
@@ -349,7 +388,7 @@ func (u *URLTest) RecheckURLTest(ctx context.Context, trace *C.URLTestTrace, pro
 			r.suspect[next] = time.Now()
 			r.mu.Unlock()
 		}
-		log.Debugln("[rx] %s: test through %s failed, recheck through %s failed too", u.Name(), failed.Name(), next.Name())
+		log.Infoln("[rx] %s: test through %s failed, recheck through %s failed too", u.Name(), failed.Name(), next.Name())
 		return 0, false
 	}
 
@@ -363,7 +402,7 @@ func (u *URLTest) RecheckURLTest(ctx context.Context, trace *C.URLTestTrace, pro
 	}
 	r.mu.Unlock()
 	if !usable {
-		log.Debugln("[rx] %s: recheck through %s passed but it is no longer usable", u.Name(), next.Name())
+		log.Infoln("[rx] %s: recheck through %s passed but it is no longer usable", u.Name(), next.Name())
 		return 0, false
 	}
 	log.Infoln("[rx] %s: test through %s failed, recheck through %s ok (%d ms)", u.Name(), failed.Name(), next.Name(), delay)

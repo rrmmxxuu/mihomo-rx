@@ -21,6 +21,7 @@ type Fallback struct {
 	testUrl        string
 	selected       string
 	expectedStatus string
+	rx             rxFallback // mihomo-rx: switch log
 }
 
 func (f *Fallback) Now() string {
@@ -102,7 +103,7 @@ func (f *Fallback) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 	return proxy
 }
 
-func (f *Fallback) findAliveProxy(touch bool) C.Proxy {
+func (f *Fallback) findAliveProxyUpstream(touch bool) C.Proxy { // mihomo-rx: wrapped by findAliveProxy
 	proxies := f.GetProxies(touch)
 	for _, proxy := range proxies {
 		if len(f.selected) == 0 {

@@ -312,6 +312,9 @@ func (r *rxURLTest) selectFast(u *URLTest, proxies []C.Proxy) C.Proxy {
 			res = current
 		} else {
 			res, reason = proxies[0], "no member has a sample yet"
+			if suspect(res) && best != nil { // upstream takes member 0; not when it was just proven bad
+				res = best
+			}
 		}
 	case currentOK && committed:
 		// only fresh evidence displaces a verified node

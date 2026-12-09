@@ -583,3 +583,17 @@ func TestRXConcurrentPinAndRecheck(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// Before any sample exists upstream takes member 0; a member 0 that was just proven bad
+// by real traffic is skipped (seen live: escalation right after start did not move the group).
+func TestRXNoSampleSkipsSuspectMemberZero(t *testing.T) {
+	a := &rxFakeProxy{name: "a", alive: true}
+	b := &rxFakeProxy{name: "b", alive: true}
+	g := rxGroup(t, URLTestOption{ScoreWindow: 10}, a, b)
+	assert.Equal(t, "a", g.fast(false).Name())
+	g.rx.mu.Lock()
+	g.rx.suspect[C.Proxy(a)] = time.Now()
+	g.rx.mu.Unlock()
+	g.fastSingle.Reset()
+	assert.Equal(t, "b", g.fast(false).Name())
+}

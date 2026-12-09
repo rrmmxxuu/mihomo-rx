@@ -167,6 +167,7 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 	var satisfied bool
 
 	defer func() {
+		t, satisfied, err = p.rxRecheck(ctx, url, expectedStatus, t, satisfied, err) // mihomo-rx
 		alive := err == nil
 		record := C.DelayHistory{Time: time.Now()}
 		if alive {

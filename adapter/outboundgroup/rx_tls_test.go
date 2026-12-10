@@ -74,12 +74,3 @@ func TestRXClassifyHello(t *testing.T) {
 		}
 	}
 }
-
-func TestRXIsServerHello(t *testing.T) {
-	assert.True(t, rxIsServerHello(rxServerHello))
-	assert.True(t, rxIsServerHello(rxServerHello[:rxReplyJudgeSize]))
-	assert.False(t, rxIsServerHello(rxServerHello[:5]), "too short to judge")
-	assert.False(t, rxIsServerHello(rxAlert))
-	assert.False(t, rxIsServerHello([]byte{rxTLSHandshake, 0x03, 0x03, 0, 4, 0x0b}), "a certificate first")
-	assert.False(t, rxIsServerHello([]byte("HTTP/1.1 200 OK\r\n")))
-}

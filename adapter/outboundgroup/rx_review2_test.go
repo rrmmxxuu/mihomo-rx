@@ -108,5 +108,188 @@ func TestRXRelayWriteErrorStopsRetry(t *testing.T) {
 	})
 }
 
-var _ = sync.Mutex{}
-var _ = time.Second
+// rxServerHelloBody is a minimal ServerHello body (no extensions unless ext is set).
+func rxServerHelloBody(ext []byte) []byte {
+	body := []byte{0x03, 0x03}
+	body = append(body, make([]byte, 32)...)
+	body = append(body, 0, 0x13, 0x01, 0)
+	if ext != nil {
+		body = append(body, byte(len(ext)>>8), byte(len(ext)))
+		body = append(body, ext...)
+	}
+	return body
+}
+
+// rxHandshakeRecords frames a handshake message (type, body) into records of at most
+// size bytes each.
+func rxHandshakeRecords(typ byte, body []byte, size int) []byte {
+	msg := append([]byte{typ, byte(len(body) >> 16), byte(len(body) >> 8), byte(len(body))}, body...)
+	var out []byte
+	for len(msg) > 0 {
+		n := size
+		if n > len(msg) {
+			n = len(msg)
+		}
+		out = append(out, rxTLSHandshake, 0x03, 0x03, byte(n>>8), byte(n))
+		out = append(out, msg[:n]...)
+		msg = msg[n:]
+	}
+	return out
+}
+
+func TestRXJudgeReply(t *testing.T) {
+	sh := rxHandshakeRecords(rxHSServerHello, rxServerHelloBody(nil), 1<<14)
+	require.Equal(t, rxServerHello, sh, "the tests' ServerHello is a valid one")
+	withExt := rxHandshakeRecords(rxHSServerHello, rxServerHelloBody([]byte{0, 43, 0, 2, 3, 4}), 1<<14)
+	frag := rxHandshakeRecords(rxHSServerHello, rxServerHelloBody([]byte{0, 43, 0, 2, 3, 4}), 1)
+	badExt := rxHandshakeRecords(rxHSServerHello, append(rxServerHelloBody([]byte{0, 43, 0, 2, 3, 4}), 9), 1<<14)
+	shortExt := rxHandshakeRecords(rxHSServerHello, rxServerHelloBody([]byte{0, 43, 0, 9, 3, 4}), 1<<14)
+	for _, tc := range []struct {
+		name string
+		b    []byte
+		want rxReplyVerdict
+	}{
+		{"nothing", nil, rxReplyMore},
+		{"the truncated reply of the review", []byte{0x16, 3, 3, 0, 0x50, 2}, rxReplyMore},
+		{"a header without its message", sh[:9], rxReplyMore},
+		{"all but one byte", sh[:len(sh)-1], rxReplyMore},
+		{"a ServerHello", sh, rxReplyValid},
+		{"with extensions", withExt, rxReplyValid},
+		{"one byte per record", frag, rxReplyValid},
+		{"one byte per record, in part", frag[:40], rxReplyMore},
+		{"more records after it", append(append([]byte(nil), sh...), 0x14, 3, 3, 0, 1, 1, 0x17, 3, 3, 0, 1, 0), rxReplyValid},
+		{"a HelloRetryRequest has the same type", rxHandshakeRecords(rxHSServerHello, rxServerHelloBody([]byte{0, 43, 0, 2, 3, 4}), 1<<14), rxReplyValid},
+		{"an alert", rxAlert, rxReplyInvalid},
+		{"a certificate first", rxHandshakeRecords(0x0b, make([]byte, 40), 1<<14), rxReplyInvalid},
+		{"too short to be a ServerHello", rxHandshakeRecords(rxHSServerHello, make([]byte, 10), 1<<14), rxReplyInvalid},
+		{"a zero-length record", []byte{0x16, 3, 3, 0, 0, 2}, rxReplyInvalid},
+		{"bytes after the extensions", badExt, rxReplyInvalid},
+		{"an extension running past the vector", shortExt, rxReplyInvalid},
+		{"HTTP", []byte("HTTP/1.1 200 OK\r\n"), rxReplyInvalid},
+		{"an alert record after a part", append(append([]byte(nil), frag[:12]...), rxAlert...), rxReplyInvalid},
+	} {
+		assert.Equal(t, tc.want, rxJudgeReply(tc.b), tc.name)
+	}
+}
+
+// Review 2, item 2: a reply that stops before a whole ServerHello is no winner: the
+// healthy route behind it still gets its chance.
+func TestRXRelayTruncatedServerHello(t *testing.T) {
+	trunc := rxServe(t, func(c net.Conn) {
+		if _, err := rxReadRecord(c); err != nil {
+			return
+		}
+		_, _ = c.Write([]byte{0x16, 3, 3, 0, 0x50, 2})
+	})
+	ok := rxServe(t, rxTLSServer(0))
+	a := rxLeaf("a", rxTo(trunc), 100)
+	b := rxLeaf("b", rxTo(ok), 100)
+	f, _ := rxFbGroup(t, rxRelayOpt, a, b)
+	c, err := f.DialContext(context.Background(), rxMeta(t))
+	require.NoError(t, err)
+	defer c.Close()
+	got, err := rxExchangeTLS(t, c, rxClientHello(false, 0), 0, 2*time.Second)
+	require.NoError(t, err)
+	assert.Equal(t, rxServerHello, got)
+	assert.Equal(t, C.Chain{"b", "fb"}, c.Chains())
+	assert.EqualValues(t, 1, b.dials.Load())
+}
+
+// rxEOFWithData returns its data together with io.EOF in one Read, then blocks: the EOF
+// must come from the relay, once, after the data.
+type rxEOFWithData struct {
+	net.Conn
+	data []byte
+	once sync.Once
+}
+
+func (c *rxEOFWithData) Read(p []byte) (int, error) {
+	n := 0
+	sent := false
+	c.once.Do(func() {
+		n = copy(p, c.data)
+		sent = true
+	})
+	if sent {
+		return n, io.EOF
+	}
+	return c.Conn.Read(p)
+}
+
+// Review 2, item 2: bytes read together with an error are delivered, then the error.
+func TestRXRelayReplyWithError(t *testing.T) {
+	addr := rxServe(t, func(c net.Conn) { _, _ = io.Copy(io.Discard, c) })
+	a := rxLeaf("a", func(ctx context.Context, m *C.Metadata) (net.Conn, error) {
+		nc, err := rxTo(addr)(ctx, m)
+		if err != nil {
+			return nil, err
+		}
+		return &rxEOFWithData{Conn: nc, data: rxServerHello}, nil
+	}, 100)
+	f, _ := rxFbGroup(t, rxRelayOpt, a)
+	c, err := f.DialContext(context.Background(), rxMeta(t))
+	require.NoError(t, err)
+	defer c.Close()
+	got, err := rxExchangeTLS(t, c, rxClientHello(false, 0), 0, 2*time.Second)
+	require.NoError(t, err)
+	assert.Equal(t, rxServerHello, got)
+	_ = c.SetReadDeadline(time.Now().Add(time.Second))
+	_, err = c.Read(make([]byte, 16))
+	assert.ErrorIs(t, err, io.EOF, "the error read with the reply comes next, not a wait for more")
+}
+
+// Review 2, item 13: when nothing wins, the client gets the first attempt's own reply or
+// error, not a later route's alert.
+func TestRXRelayFirstAttemptAnswersWhenAllFail(t *testing.T) {
+	alert := rxServe(t, rxAlertServer)
+	t.Run("a0 closes, a1 alerts: a0's error", func(t *testing.T) {
+		closer := rxServe(t, func(c net.Conn) { _, _ = rxReadRecord(c) })
+		a := rxLeaf("a", rxTo(closer), 100)
+		b := rxLeaf("b", rxTo(alert), 100)
+		f, _ := rxFbGroup(t, rxRelayOpt, a, b)
+		c, err := f.DialContext(context.Background(), rxMeta(t))
+		require.NoError(t, err)
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		_, err = c.Write(rxClientHello(false, 0))
+		if err == nil {
+			got := make([]byte, len(rxAlert))
+			_, err = io.ReadFull(c, got)
+			assert.NotEqual(t, rxAlert, got, "b's alert")
+		}
+		assert.ErrorIs(t, err, C.ErrRXPlanExhausted)
+		assert.ErrorIs(t, err, io.EOF, "a0's own end")
+	})
+	t.Run("a0 answers part of a reply, then closes: those bytes, then its error", func(t *testing.T) {
+		part := rxServe(t, func(c net.Conn) {
+			if _, err := rxReadRecord(c); err != nil {
+				return
+			}
+			_, _ = c.Write([]byte{0x16, 3, 3, 0, 0x50, 2})
+		})
+		a := rxLeaf("a", rxTo(part), 100)
+		b := rxLeaf("b", rxTo(alert), 100)
+		f, _ := rxFbGroup(t, rxRelayOpt, a, b)
+		c, err := f.DialContext(context.Background(), rxMeta(t))
+		require.NoError(t, err)
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		_, err = c.Write(rxClientHello(false, 0))
+		require.NoError(t, err)
+		got, err := io.ReadAll(c)
+		assert.Equal(t, []byte{0x16, 3, 3, 0, 0x50, 2}, got)
+		assert.NoError(t, err, "io.ReadAll ends on EOF")
+		assert.Equal(t, C.Chain{"a", "fb"}, c.Chains())
+	})
+}
+
+// Review 2, item 2: a ClientHello whose extensions end before its body does is not
+// replayed.
+func TestRXClassifyHelloTrailingBytes(t *testing.T) {
+	h := append(rxClientHello(false, 0), 0xee) // one byte after the extensions
+	h[4]++                                     // record length
+	h[8]++                                     // handshake length (low byte)
+	kind, _, _, why := rxClassifyHello(h)
+	assert.Equal(t, rxHelloNo, kind)
+	assert.Equal(t, "malformed ClientHello", why)
+}

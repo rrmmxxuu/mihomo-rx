@@ -8,10 +8,13 @@ package outboundgroup
 // such a connection keeps the route that connected first (dial-phase relay only).
 //
 // A ClientHello is replayed only when its last record ends exactly where the message
-// ends (nothing else rides along). A reply wins only when its first record is a
-// handshake record whose length covers a handshake header and whose message is a
-// ServerHello (a HelloRetryRequest has the same message type). An alert or any other byte is not
-// a win and not evidence against anyone.
+// ends (nothing else rides along), and its extensions end exactly where its body ends.
+//
+// A reply wins only with a whole ServerHello (a HelloRetryRequest has the same message
+// type): its handshake message collected from handshake records (one or several), at
+// most rxServerHelloMax bytes, that parses. A reply that stops before (the route closes,
+// the plan's deadline passes) is a failure. An alert or any other byte is not a win and
+// not evidence against anyone.
 
 const (
 	rxTLSHandshake   = 0x16
@@ -19,7 +22,8 @@ const (
 	rxHSClientHello  = 0x01
 	rxHSServerHello  = 0x02
 	rxExtEarlyData   = 42
-	rxReplyJudgeSize = 6 // record header + handshake type
+	rxServerHelloMin = 38      // version, random, session id length, suite, compression
+	rxServerHelloMax = 8 << 10 // far above a post-quantum key share
 )
 
 type rxHelloKind uint8
@@ -165,10 +169,9 @@ func rxHelloEarlyData(body []byte) (early bool, ok bool) {
 	}
 	extLen := int(p[0])<<8 | int(p[1])
 	p = p[2:]
-	if len(p) < extLen {
+	if len(p) != extLen { // the extensions end where the body ends
 		return false, false
 	}
-	p = p[:extLen]
 	for len(p) > 0 {
 		if len(p) < 4 {
 			return false, false
@@ -186,10 +189,90 @@ func rxHelloEarlyData(body []byte) (early bool, ok bool) {
 	return early, true
 }
 
-// rxIsServerHello reports whether a reply's first bytes are a handshake record carrying
-// a ServerHello (or a HelloRetryRequest, which has the same type).
-func rxIsServerHello(b []byte) bool {
-	return len(b) >= rxReplyJudgeSize && b[0] == rxTLSHandshake && b[1] == 0x03 &&
-		int(b[3])<<8|int(b[4]) >= 4 && // the record holds at least a handshake header
-		b[5] == rxHSServerHello
+type rxReplyVerdict uint8
+
+const (
+	rxReplyMore    rxReplyVerdict = iota // a ServerHello so far: more bytes are needed
+	rxReplyValid                         // a whole ServerHello (or HelloRetryRequest)
+	rxReplyInvalid                       // anything else: an alert, not TLS, malformed
+)
+
+// rxJudgeReply looks at a server's first bytes: a ServerHello, collected from handshake
+// records, wins once it is whole and parses.
+func rxJudgeReply(b []byte) rxReplyVerdict {
+	var hs [4]byte // the handshake header, once collected
+	got := 0       // handshake bytes seen so far
+	msgEnd := -1   // handshake bytes up to the end of the ServerHello, once known
+	var body []byte
+	for off := 0; ; {
+		if len(b)-off < 5 {
+			h := b[off:]
+			if (len(h) >= 1 && h[0] != rxTLSHandshake) || (len(h) >= 2 && h[1] != 0x03) {
+				return rxReplyInvalid
+			}
+			return rxReplyMore
+		}
+		h := b[off : off+5]
+		rl := int(h[3])<<8 | int(h[4])
+		if h[0] != rxTLSHandshake || h[1] != 0x03 || rl == 0 || rl > rxTLSRecordMax {
+			return rxReplyInvalid
+		}
+		rec := b[off+5:]
+		if len(rec) > rl {
+			rec = rec[:rl]
+		}
+		for _, x := range rec {
+			if got < 4 {
+				hs[got] = x
+				got++
+				if got == 1 && x != rxHSServerHello {
+					return rxReplyInvalid
+				}
+				if got == 4 {
+					l := int(hs[1])<<16 | int(hs[2])<<8 | int(hs[3])
+					if l < rxServerHelloMin || l > rxServerHelloMax {
+						return rxReplyInvalid
+					}
+					msgEnd = 4 + l
+					body = make([]byte, 0, l)
+				}
+				continue
+			}
+			body = append(body, x)
+			got++
+			if got == msgEnd {
+				if !rxServerHelloParses(body) {
+					return rxReplyInvalid
+				}
+				return rxReplyValid
+			}
+		}
+		if len(rec) < rl {
+			return rxReplyMore // the rest of this record is still to come
+		}
+		off += 5 + rl
+	}
+}
+
+// rxServerHelloParses checks the layout of a ServerHello body: the fixed fields, and
+// extensions (if any) that end exactly where the body ends.
+func rxServerHelloParses(body []byte) bool {
+	p := body[2+32:] // version, random
+	if len(p) < 1 || int(p[0]) > 32 || len(p) < 1+int(p[0])+3 {
+		return false
+	}
+	p = p[1+int(p[0])+3:] // session id, suite, compression
+	if len(p) == 0 {
+		return true
+	}
+	if len(p) < 2 || int(p[0])<<8|int(p[1]) != len(p)-2 {
+		return false
+	}
+	for p = p[2:]; len(p) > 0; {
+		if len(p) < 4 || len(p) < 4+(int(p[2])<<8|int(p[3])) {
+			return false
+		}
+		p = p[4+(int(p[2])<<8|int(p[3])):]
+	}
+	return true
 }

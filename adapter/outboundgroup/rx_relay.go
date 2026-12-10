@@ -103,7 +103,8 @@ type rxAttempt struct {
 	conn       C.Conn
 	connClosed bool
 	err        error
-	reply      []byte
+	reply      []byte // the bytes it answered with, whole or in part
+	replyErr   error  // the error read together with (or right after) reply
 	registered bool
 	witEnd     time.Time // a witness: when its budget ends
 }
@@ -187,6 +188,7 @@ type rxRelayConn struct {
 	flushErr  error  // writing unsent failed: the client's byte stream is broken
 	flushLeft int    // bytes of unsent that the failed flush did not write
 	pending   []byte // the winner's first bytes, not read yet
+	readErr   error  // the error read with them, for the client's read after them
 	failErr   error
 	late      *rxLate
 	wit       *rxWitnesses
@@ -391,7 +393,8 @@ func (c *rxRelayConn) liveLocked() bool {
 func (c *rxRelayConn) endedLocked(a *rxAttempt, now time.Time) func() {
 	c.endLocked(a)
 	var closeConn C.Conn
-	if a.state != rxAtInvalid && a.conn != nil && !a.connClosed { // an answer stays open: it may be all there is
+	// the first attempt's answer stays open: the client gets it if nothing wins (§12.3)
+	if !(a.idx == 0 && a.state == rxAtInvalid) && a.conn != nil && !a.connClosed {
 		a.connClosed = true
 		closeConn = a.conn
 	}
@@ -424,25 +427,19 @@ func (c *rxRelayConn) endedLocked(a *rxAttempt, now time.Time) func() {
 	}
 }
 
-// exhaustLocked ends a plan without a valid reply. The client gets the first answer
-// there was (an alert, say), else an error that stops the tunnel's own retry.
+// exhaustLocked ends a plan without a valid reply. The client gets what the first
+// attempt got (§12.3): its answer (an alert, say, or the part of a reply that came
+// before its route closed), then its error; with no answer at all, its error, in one
+// that stops the tunnel's own retry.
 func (c *rxRelayConn) exhaustLocked(now time.Time) func() {
-	for _, a := range c.attempts {
-		if a.state == rxAtInvalid && a.conn != nil && !a.connClosed {
-			post := c.commitLocked(a, rxCommitFallback, now)
-			return func() {
-				post()
-				c.logFailed(now, "the first answer is passed on")
-			}
+	if a0 := c.attempts[0]; len(a0.reply) > 0 && a0.conn != nil {
+		post := c.commitLocked(a0, rxCommitFallback, now)
+		return func() {
+			post()
+			c.logFailed(now, "its answer is passed on")
 		}
 	}
-	var first error
-	for _, a := range c.attempts {
-		if a.err != nil {
-			first = a.err
-			break
-		}
-	}
+	first := c.attempts[0].err
 	if first == nil {
 		first = fmt.Errorf("no reply in %dms", now.Sub(c.start).Milliseconds())
 	}
@@ -604,6 +601,7 @@ func (c *rxRelayConn) service(a *rxAttempt) {
 	_ = conn.SetWriteDeadline(dl)
 	_, err := conn.Write(hello)
 	var reply []byte
+	verdict := rxReplyMore
 	if err == nil {
 		c.mu.Lock()
 		if a.state != rxAtReplaying {
@@ -614,13 +612,13 @@ func (c *rxRelayConn) service(a *rxAttempt) {
 		_ = conn.SetReadDeadline(dl)
 		a.state = rxAtReading
 		c.mu.Unlock()
-		reply, err = rxReadReply(conn)
+		reply, verdict, err = rxReadReply(conn)
 	}
 
 	c.mu.Lock()
 	if a.state == rxAtWitness { // lost meanwhile: an answer clears it, none proves it
 		c.mu.Unlock()
-		c.witnessDone(a, len(reply) == 0, err)
+		c.witnessDone(a, verdict == rxReplyMore, err)
 		return
 	}
 	if a.state != rxAtReplaying && a.state != rxAtReading {
@@ -630,14 +628,14 @@ func (c *rxRelayConn) service(a *rxAttempt) {
 	now := time.Now()
 	var post func()
 	switch {
-	case rxIsServerHello(reply) && c.phase == rxRlArmed:
-		a.reply = reply
+	case verdict == rxReplyValid && c.phase == rxRlArmed:
+		a.reply, a.replyErr = reply, err
 		post = c.commitLocked(a, rxCommitValid, now)
-	case len(reply) > 0:
-		a.state, a.reply, a.end = rxAtInvalid, reply, now
+	case verdict != rxReplyMore:
+		a.state, a.reply, a.replyErr, a.end = rxAtInvalid, reply, err, now
 		post = c.endedLocked(a, now)
-	default:
-		a.err, a.end, a.state = err, now, rxAtFailed
+	default: // no whole reply: a failure; the part that came is kept for §12.3
+		a.err, a.end, a.state, a.reply = err, now, rxAtFailed, reply
 		if rxIsTimeout(err) {
 			a.state = rxAtTimedOut
 		}
@@ -646,24 +644,32 @@ func (c *rxRelayConn) service(a *rxAttempt) {
 	c.unlock(post)
 }
 
-// rxReadReply reads until the first reply can be judged (6 bytes) or the connection
-// ends; it keeps exactly the bytes read.
-func rxReadReply(conn net.Conn) ([]byte, error) {
+// rxReadReply reads until the first reply can be judged (rxJudgeReply) or the
+// connection ends (its deadline is the plan's). It keeps exactly the bytes read, and the
+// error that ended the reading, which the client gets after the bytes.
+func rxReadReply(conn net.Conn) ([]byte, rxReplyVerdict, error) {
 	b := buf.NewSize(rxReplyReadSize)
 	defer b.Release()
 	p := b.FreeBytes()
 	have := 0
-	for have < rxReplyJudgeSize {
-		n, err := conn.Read(p[have:])
+	verdict := rxReplyMore
+	var err error
+	for verdict == rxReplyMore && err == nil {
+		if have == len(p) { // no ServerHello is this big
+			verdict = rxReplyInvalid
+			break
+		}
+		var n int
+		n, err = conn.Read(p[have:])
 		have += n
-		if err != nil {
-			if have > 0 {
-				break // judge what came; the error shows again on the next read
-			}
-			return nil, err
+		if n > 0 {
+			verdict = rxJudgeReply(p[:have])
 		}
 	}
-	return append([]byte(nil), p[:have]...), nil
+	if have == 0 {
+		return nil, verdict, err
+	}
+	return append([]byte(nil), p[:have]...), verdict, err
 }
 
 // commitLocked fixes the winner. The winner leaves the plan's deadline for the caller's
@@ -682,7 +688,11 @@ func (c *rxRelayConn) commitLocked(w *rxAttempt, mode rxCommitMode, now time.Tim
 	}
 	c.endLocked(w)
 	c.winner, c.phase = w, rxRlPass
-	c.pending, w.reply = w.reply, nil
+	c.pending, c.readErr = w.reply, w.replyErr
+	if c.readErr == nil && (w.state == rxAtFailed || w.state == rxAtTimedOut) {
+		c.readErr = w.err // a first attempt that failed after part of a reply (§12.3)
+	}
+	w.reply, w.replyErr = nil, nil
 	// client bytes accepted so far that the winner has not got: all of them for a route
 	// fixed without a race (it never saw the kept ClientHello prefix), the bytes after
 	// the ClientHello for a race winner. They go out first, once, in order (flushUnsent).
@@ -1161,6 +1171,11 @@ func (c *rxRelayConn) Read(p []byte) (int, error) {
 				c.mu.Unlock()
 				return n, nil
 			}
+			if err := c.readErr; err != nil { // read with the reply: it comes after it, once
+				c.readErr = nil
+				c.mu.Unlock()
+				return 0, err
+			}
 			conn, late := c.winner.conn, c.late
 			c.mu.Unlock()
 			n, err := conn.Read(p)
@@ -1202,7 +1217,7 @@ func (c *rxRelayConn) settleLate(late *rxLate) {
 func (c *rxRelayConn) passConn() C.Conn {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.phase == rxRlPass && !c.closed && len(c.pending) == 0 && c.late == nil &&
+	if c.phase == rxRlPass && !c.closed && len(c.pending) == 0 && c.readErr == nil && c.late == nil &&
 		len(c.unsent) == 0 && !c.flushing && c.flushErr == nil {
 		return c.winner.conn
 	}

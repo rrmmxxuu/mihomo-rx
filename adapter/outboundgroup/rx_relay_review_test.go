@@ -278,9 +278,9 @@ func TestRXRelayPolicyMemberIsTerminal(t *testing.T) {
 
 // Review bug 4: replay and reply framing.
 func TestRXReplayFraming(t *testing.T) {
-	assert.False(t, rxIsServerHello([]byte{0x16, 3, 3, 0, 0, 2}), "a zero-length record")
-	assert.False(t, rxIsServerHello([]byte{0x16, 3, 3, 0, 3, 2}), "shorter than a handshake header")
-	assert.True(t, rxIsServerHello([]byte{0x16, 3, 3, 0, 4, 2}))
+	assert.Equal(t, rxReplyInvalid, rxJudgeReply([]byte{0x16, 3, 3, 0, 0, 2}), "a zero-length record")
+	assert.Equal(t, rxReplyMore, rxJudgeReply([]byte{0x16, 3, 3, 0, 4, 2}), "a header is not a ServerHello yet (review 2)")
+	assert.Equal(t, rxReplyValid, rxJudgeReply(rxServerHello))
 
 	h := rxClientHello(false, 0)
 	h[4] += 4

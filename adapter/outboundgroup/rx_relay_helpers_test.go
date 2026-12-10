@@ -54,9 +54,10 @@ func rxClientHello(early bool, pad int) []byte {
 	return append(rec, hs...)
 }
 
-// rxServerHello is the start of a server's first flight: a handshake record with a
-// ServerHello header.
-var rxServerHello = []byte{rxTLSHandshake, 0x03, 0x03, 0x00, 0x04, rxHSServerHello, 0, 0, 0}
+// rxServerHello is a server's first record: a minimal ServerHello (TLS 1.2 framing,
+// no extensions).
+var rxServerHello = append([]byte{rxTLSHandshake, 0x03, 0x03, 0x00, 42, rxHSServerHello, 0, 0, 38, 0x03, 0x03},
+	append(make([]byte, 32), 0, 0x13, 0x01, 0)...)
 
 // rxAlert is a plaintext fatal alert (handshake_failure).
 var rxAlert = []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28}

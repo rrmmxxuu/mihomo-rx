@@ -171,6 +171,7 @@ type rxRelayConn struct {
 	deadline time.Time
 
 	mu        sync.Mutex
+	wmu       sync.Mutex    // orders every write to the winner (unsent first); taken before mu
 	changed   chan struct{} // closed and replaced on every change waiters care about
 	phase     rxRelayPhase
 	attempts  []*rxAttempt
@@ -181,6 +182,9 @@ type rxRelayConn struct {
 	hello     []byte // the client's first bytes; the ClientHello block once armed
 	extra     []byte // client bytes after the ClientHello block, for the winner
 	wrote     bool
+	unsent    []byte // client bytes accepted before the commit, not yet on the winner
+	flushing  bool   // unsent is being written
+	flushErr  error  // writing unsent failed: the client's byte stream is broken
 	pending   []byte // the winner's first bytes, not read yet
 	failErr   error
 	late      *rxLate
@@ -678,19 +682,36 @@ func (c *rxRelayConn) commitLocked(w *rxAttempt, mode rxCommitMode, now time.Tim
 	c.endLocked(w)
 	c.winner, c.phase = w, rxRlPass
 	c.pending, w.reply = w.reply, nil
-	c.hello = nil
+	// client bytes accepted so far that the winner has not got: all of them for a route
+	// fixed without a race (it never saw the kept ClientHello prefix), the bytes after
+	// the ClientHello for a race winner. They go out first, once, in order (flushUnsent).
+	var unsent []byte
+	if mode == rxCommitDirect {
+		unsent = append(c.hello, c.extra...)
+	} else {
+		unsent = c.extra
+	}
+	if len(unsent) > 0 {
+		c.unsent = unsent
+	}
+	c.hello, c.extra = nil, nil
 	if c.timer != nil {
 		c.timer.Stop()
 	}
 	var cancels []context.CancelFunc
 	var closes []io.Closer
 	var witnesses []*rxAttempt
+	var dialStops []func() // witnesses still dialing: their dial stops at the end of the budget
+	var dialStopIn []time.Duration
 	for _, a := range c.attempts {
 		if a != w && mode == rxCommitValid && recs != nil && rxWitnessable(a, w, now) {
 			a.state, a.witEnd = rxAtWitness, a.start.Add(a.budget)
 			c.endLocked(a)
 			if a.conn != nil { // reading its reply: stop at the end of its budget
 				_ = a.conn.SetReadDeadline(a.witEnd)
+			} else {
+				dialStops = append(dialStops, a.cancel)
+				dialStopIn = append(dialStopIn, a.witEnd.Sub(now))
 			}
 			witnesses = append(witnesses, a)
 			continue
@@ -712,7 +733,11 @@ func (c *rxRelayConn) commitLocked(w *rxAttempt, mode rxCommitMode, now time.Tim
 	// that end by themselves) and the plan is used up
 	c.attempts, c.plan = []*rxAttempt{w}, nil
 	conn := w.conn
-	_ = conn.SetDeadline(time.Time{})
+	// clear the plan's deadlines with the two setters: a wrapped connection
+	// (deadline.Conn, which outbound.NewConn puts around most proxy connections) keeps
+	// its read deadline in its own pipe, which SetDeadline passes by
+	_ = conn.SetReadDeadline(time.Time{})
+	_ = conn.SetWriteDeadline(time.Time{})
 	if !c.readDL.IsZero() {
 		_ = conn.SetReadDeadline(c.readDL)
 	}
@@ -743,22 +768,23 @@ func (c *rxRelayConn) commitLocked(w *rxAttempt, mode rxCommitMode, now time.Tim
 		for _, cl := range closes {
 			_ = cl.Close()
 		}
+		for _, fn := range routes {
+			fn(c)
+		}
+		_ = c.flushUnsent() // its error is kept for the client's next write
 		if shut {
+			c.wmu.Lock()
 			if ok, _ := rxCloseWrite(conn); !ok {
 				_ = conn.Close()
 			}
-		}
-		for _, fn := range routes {
-			fn(c)
+			c.wmu.Unlock()
 		}
 		if mode != rxCommitFallback {
 			c.s.carried(w.cand.member)
 			c.s.f.rxOnDialSuccess()
 		}
-		for _, a := range witnesses {
-			if !a.connected { // dialing: the dial stops at the end of its budget
-				time.AfterFunc(a.witEnd.Sub(now), a.cancel)
-			}
+		for i, stop := range dialStops {
+			time.AfterFunc(dialStopIn[i], stop)
 		}
 		if mode == rxCommitValid && recs != nil && len(witnesses) == 0 {
 			c.settle(recs, wRec, now, now)
@@ -960,9 +986,8 @@ func (c *rxRelayConn) Write(b []byte) (int, error) {
 		}
 		switch c.phase {
 		case rxRlPass:
-			conn := c.winner.conn
 			c.mu.Unlock()
-			return conn.Write(b)
+			return c.writeWinner(b)
 		case rxRlFailed:
 			err := c.failErr
 			c.mu.Unlock()
@@ -987,9 +1012,8 @@ func (c *rxRelayConn) firstWriteLocked(b []byte) (int, error) {
 			c.mu.Unlock()
 			return 0, nil
 		}
-		conn := c.cur.conn
 		c.unlock(c.commitLocked(c.cur, rxCommitDirect, now)) // nothing to replay
-		return conn.Write(b)
+		return c.writeWinner(b)
 	}
 	var kind rxHelloKind
 	var n, need int
@@ -1010,9 +1034,8 @@ func (c *rxRelayConn) firstWriteLocked(b []byte) (int, error) {
 			c.mu.Unlock()
 			return len(b), nil
 		default:
-			conn := c.cur.conn
 			c.unlock(c.commitLocked(c.cur, rxCommitDirect, now))
-			return conn.Write(b)
+			return c.writeWinner(b)
 		}
 	} else {
 		appended := false
@@ -1033,13 +1056,13 @@ func (c *rxRelayConn) firstWriteLocked(b []byte) (int, error) {
 			c.mu.Unlock()
 			return len(b), nil
 		default:
-			data := c.hello // the kept bytes go first, in order
-			if !appended {
-				data = append(data, b...)
-			}
-			conn := c.cur.conn
+			// the kept bytes (with b when it fit) become the winner's unsent bytes and
+			// go first, in order
 			c.unlock(c.commitLocked(c.cur, rxCommitDirect, now))
-			if _, err := conn.Write(data); err != nil {
+			if !appended {
+				return c.writeWinner(b)
+			}
+			if err := c.flushUnsent(); err != nil {
 				return 0, err
 			}
 			return len(b), nil
@@ -1063,13 +1086,11 @@ func (c *rxRelayConn) firstWriteLocked(b []byte) (int, error) {
 		}
 		switch c.phase {
 		case rxRlPass:
-			extra, conn := c.extra, c.winner.conn
-			c.extra = nil
 			c.mu.Unlock()
-			if len(extra) > 0 {
-				if _, err := conn.Write(extra); err != nil {
-					return 0, err
-				}
+			// the bytes after the ClientHello are the winner's unsent bytes: written by
+			// the commit, or by this flush if it has not come to them yet
+			if err := c.flushUnsent(); err != nil {
+				return 0, err
 			}
 			return len(b), nil
 		case rxRlFailed:
@@ -1144,7 +1165,8 @@ func (c *rxRelayConn) settleLate(late *rxLate) {
 func (c *rxRelayConn) passConn() C.Conn {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.phase == rxRlPass && !c.closed && len(c.pending) == 0 && c.late == nil {
+	if c.phase == rxRlPass && !c.closed && len(c.pending) == 0 && c.late == nil &&
+		len(c.unsent) == 0 && !c.flushing && c.flushErr == nil {
 		return c.winner.conn
 	}
 	return nil
@@ -1225,7 +1247,7 @@ func (c *rxRelayConn) Close() error {
 	if c.timer != nil {
 		c.timer.Stop()
 	}
-	c.hello, c.extra, c.pending, c.late, c.onRoute = nil, nil, nil, nil, nil
+	c.hello, c.extra, c.pending, c.late, c.onRoute, c.unsent = nil, nil, nil, nil, nil, nil
 	c.bumpLocked()
 	c.unlock(func() {
 		for _, cancel := range cancels {
@@ -1239,19 +1261,89 @@ func (c *rxRelayConn) Close() error {
 }
 
 // CloseWrite half-closes the winner; before there is one, at the commit.
+//
+// While the client's first bytes are undecided (idle) no more can come, so the route
+// that connected first is fixed now, with what was kept. While a race runs the
+// half-close waits for the winner. Either way it follows the client's bytes.
 func (c *rxRelayConn) CloseWrite() error {
 	c.mu.Lock()
-	if c.phase != rxRlPass || c.closed {
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	switch c.phase {
+	case rxRlPass:
+	case rxRlIdle:
+		c.writeShut = true
+		c.unlock(c.commitLocked(c.cur, rxCommitDirect, time.Now())) // flushes, then half-closes
+		return c.writeErr()
+	default:
 		c.writeShut = true
 		c.mu.Unlock()
 		return nil
 	}
 	conn := c.winner.conn
 	c.mu.Unlock()
-	if ok, err := rxCloseWrite(conn); ok {
+	c.wmu.Lock()
+	err := c.flushUnsentW()
+	ok := false
+	if err == nil {
+		ok, err = rxCloseWrite(conn)
+	}
+	c.wmu.Unlock()
+	if ok || err != nil {
 		return err
 	}
 	return c.Close() // what N.Relay does for a connection without half-close
+}
+
+// flushUnsent writes the client bytes the winner has not got yet, once, before any
+// later write.
+func (c *rxRelayConn) flushUnsent() error {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	return c.flushUnsentW()
+}
+
+// flushUnsentW is flushUnsent with c.wmu held.
+func (c *rxRelayConn) flushUnsentW() error {
+	c.mu.Lock()
+	if c.flushErr != nil || len(c.unsent) == 0 || c.winner == nil {
+		err := c.flushErr
+		c.mu.Unlock()
+		return err
+	}
+	data, conn := c.unsent, c.winner.conn
+	c.unsent, c.flushing = nil, true
+	c.mu.Unlock()
+	_, err := conn.Write(data)
+	c.mu.Lock()
+	c.flushing = false
+	if err != nil {
+		c.flushErr = err
+	}
+	c.mu.Unlock()
+	return err
+}
+
+// writeErr is the error of a failed flush, if any.
+func (c *rxRelayConn) writeErr() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.flushErr
+}
+
+// writeWinner writes b to the winner after the unsent bytes.
+func (c *rxRelayConn) writeWinner(b []byte) (int, error) {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	if err := c.flushUnsentW(); err != nil {
+		return 0, err
+	}
+	c.mu.Lock()
+	conn := c.winner.conn
+	c.mu.Unlock()
+	return conn.Write(b)
 }
 
 func (c *rxRelayConn) setDeadline(read, write bool, t time.Time) error {
@@ -1270,7 +1362,12 @@ func (c *rxRelayConn) setDeadline(read, write bool, t time.Time) error {
 	conn := c.winner.conn
 	switch {
 	case read && write:
-		return conn.SetDeadline(t)
+		// both setters: deadline.Conn (around most proxy connections) keeps the read
+		// deadline in its own pipe, which SetDeadline passes by
+		if err := conn.SetReadDeadline(t); err != nil {
+			return err
+		}
+		return conn.SetWriteDeadline(t)
 	case read:
 		return conn.SetReadDeadline(t)
 	default:

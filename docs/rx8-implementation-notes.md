@@ -123,7 +123,7 @@
 
 **adapter/outboundgroup/rx_tls.go**（新）
 - `rxClassifyHello`：按记录长度判断 ClientHello，支持多记录拼装，返回精确长度（用于按需精确分配缓冲）。只有最后一个记录恰好结束在 ClientHello 消息末尾时才可重放；记录里在 ClientHello 之后还带别的字节时不重放（直接定路）。
-- `rxIsServerHello`：判定 `16 03 xx len len 02`，并要求记录长度 ≥4（能容纳完整的握手头）。
+- ~~`rxIsServerHello`~~（第二轮评审已删除，见 §10.2）：现由 `rxJudgeReply` 跨记录收齐握手消息，判定完整的 ServerHello / HelloRetryRequest。
 
 ## 3. 偏离与取舍（均选较安全的一侧）
 
@@ -133,21 +133,21 @@
    - 10–30 min 之间降级，保持当前级别（规格未定义）。
    - 级别对应 hold ×1 / ×2.5 / ×5（120/300/600 s）。
 3. Unknown→Good 的条件：一次正常测速通过、一次连接获胜，或一次验证被推翻且有叶子通过。
-4. alert 推进计划但不构成证据；只有 alert 时交付第一个。
+4. alert 推进计划但不构成证据。~~只有 alert 时交付第一个~~ → 第二轮评审改为：全部失败时交付 a0 自己的回复或错误（§10.2）。
 5. 直接定路的情形：空的预写、非 TLS、先读后写、空闲中到达 D。直接定路的证据要等赢家吐出首字节才发。
-6. 计划尾部会排上不合格成员（在合格成员之后），全员不合格时仍有路可走。
-7. 探测要求 204，组里显式设了 expected-status 时以组为准。
+6. ~~计划尾部会排上不合格成员（在合格成员之后）~~ → 第二轮评审改为：有合格成员时计划只含合格成员；全员不合格时才用全部成员兜底（§10.6）。
+7. ~~探测要求 204，组里显式设了 expected-status 时以组为准~~ → 第二轮评审改为：验证与回归探测一律要求 204，组的 expected-status 只用于上游测速（§10.7）。
 8. "完整一轮全员失败"只在 URLTest.healthCheck 路径（由 onDialFailed 触发）上观测到。provider 的定时轮次由外层测速线索覆盖。
 9. 不透明成员按 Unwrap 下钻到叶子来探测。WireGuard 之类绑定的情况无法判为"不可判定"。
 10. ClientHello 只到一部分时，logMetadata 可能显示第一条路由的链。tracker 在定路后刷新，但刷新在 commit 之后立即进行、不在锁内，客户端可能早几微秒读到首包（测试用 Eventually）。
 11. 按目标回避不支持由探测提前解除。
 12. 见证者机制：规格要求"独立耗尽自身预算"才算证据，而计划时间表下（a2 在 T0+1 s 启动）m1 的备选叶子在赢家回复时往往还没耗尽预算。若在定路时直接取消，整组黑洞永远拿不到成员证据（§9.2 无法成立）。所以让它在预算内继续跑完，代价是救回路径上最多多占一个连接和一个 goroutine ≤1.5 s。常用路径不受影响。
-13. 每个连接、每个内层 url-test 只调用一次上游 `onDialFailed`：上游的 "connection refused" 分支在锁外跑健康检查，并发两次是数据竞争。外层 fallback 本来就只对 a0 调用一次。
-14. 上游 `onDialSuccess` 在锁外写 failedTimes。接力路径改用 `rxOnDialSuccess`：取同一把锁，锁忙时跳过，不在客户端 goroutine 上等待健康检查。上游自身路径未改。
+13. 每个连接、每个内层 url-test 只调用一次上游 `onDialFailed`，与上游自身每次拨号只报一次的计数一致。外层 fallback 本来就只对 a0 调用一次。（第二轮评审后 GroupBase 自身已无竞争，见 §10.12。）
+14. ~~接力路径改用 `rxOnDialSuccess`（TryLock）~~ → 第二轮评审修正 GroupBase 本身后删除，接力路径直接调用 `onDialSuccess`（§10.12）。
 15. 日志 `recovered (n rounds, …)` 中，n 是到回归时连续通过的轮数，hold 期间也会累计，所以可能大于 recover-checks；括号里只列最近 recover-checks 个延迟。
 16. 策略成员（REJECT、REJECT-DROP、PASS、COMPATIBLE、DNS）终止计划，而不是被当作"失败的尝试"跳过（评审 bug 3）。排在后面的策略成员截断计划：前面的尝试都失败时，连接返回 ErrRXPlanExhausted，而不是去拨策略成员。这与上游一致：上游只拨所选成员一次。
 17. ClientHello 记录在消息之后还带字节（规格未覆盖）：不重放，直接定为第一个路由，所有已接收字节原样交付。
-18. websocket early-data（`websocketWithEarlyDataConn`）和 TFO（`tfoConn`）在懒拨号完成前，deadline setter 是空操作。重放写会触发真正的拨号/握手，可能卡住，直到协调器在定路时或 D 时关闭连接。所以这类连接的重放写受 D 约束而不是受预算约束。卡住的写算"未完成的重放"，不作证据（损失精度，不会误判）。
+18. websocket early-data（`websocketWithEarlyDataConn`）和 TFO（`tfoConn`）在懒拨号完成前，deadline setter 是空操作（TFO 的关闭与晚到连接见 §10.14）。重放写会触发真正的拨号/握手，可能卡住，直到协调器在定路时或 D 时关闭连接。所以这类连接的重放写受 D 约束而不是受预算约束。卡住的写算"未完成的重放"，不作证据（损失精度，不会误判）。
 19. 空闲时 CloseWrite 立即定路（见 §2 relay 部分）。规格没有写半关闭。
 
 ## 4. 测试发现并修正的问题（219c7ae0、85e90bdc）
@@ -241,7 +241,7 @@ ns/op 都在 21–30 µs，偶有调度抖动的离群值，不作比较。
     - 21:00:00 低倍率→甲骨文
   - 无回切到仍坏的成员；甲骨文的三次单点通过不导致回归。
 - **其他**
-  - TestRXClassifyHello、TestRXIsServerHello。
+  - TestRXClassifyHello（TestRXIsServerHello 在第二轮评审中由 TestRXJudgeReply 取代）。
   - TestRXTrackerRefreshAndJSON（与上游编码逐字段比对，并发快照）、TestRXTrackerPlainConn。
   - TestRXRetireOnReload、TestRXPlanExhaustedStopsRetry（含反例）。
   - BenchmarkRXCommonPath、TestRXRetainedPerConn（测量，`-short` 跳过）。
@@ -281,7 +281,7 @@ ok  	github.com/metacubex/mihomo/adapter/outboundgroup	136.109s
 ## 8. 已知限制与未验证项
 
 - 只做了单元测试和本地端到端测试，没有在真实节点、真实路由器上跑过。vless/vision、REALITY 等真实协议下的重放行为，只用 headroom 模拟验证过。
-- 上游 `GroupBase` 的 failedTimes 在 "connection refused" 分支与 healthCheck 中存在锁外写，属上游既有竞争。接力路径已尽量避免并发触发，但并发的不同连接之间仍可能触发（与上游相同）。
+- ~~上游 `GroupBase` 的 failedTimes 锁外写~~：第二轮评审已修正（§10.12）。
 - tracker 的路线刷新与客户端读到首包之间有微秒级先后（§3.10）。
 - 回放测试的时间是压缩的：relay 用测试时间表（T0 150 ms），线索与回归用虚拟时钟。生产时间表下见证者会让成员证据晚到最多 1.5 s。
 - 线索之一"完整一轮全员失败"只走 URLTest.healthCheck 路径（§3.8）。
@@ -328,3 +328,149 @@ ok  	github.com/metacubex/mihomo/adapter/outboundgroup	136.109s
   - 见证者：通过 `witnessDone` 关闭连接。
   - 等待登记：在尝试结束、定路或关闭时清理（已有测试断言为 0）。
   - TestRXRelayThreeStuckAttempts 和 TestRXRegressSchedulerLifecycle 检查 goroutine 无泄漏。
+
+## 10. 第二轮代码评审修正（d03c4dbb … 1e4bb07d）
+
+评审：review-code-2.md（协调方给出 14 项，按顺序处理）。每项先写回归测试并确认在修正前失败，然后修正。确认失败的方式有三种：
+- 在修正前的代码上直接运行；
+- 用 git archive 导出修正前的版本，在副本里运行；
+- 变异检查：修正后撤回关键一行，测试随之失败。
+
+新测试在 `adapter/outboundgroup/rx_review2_test.go`、`rx_groupbase_test.go`、`component/dialer/rx_tfo_test.go` 和 `tunnel/rx_reload_test.go`。
+
+### 提交
+
+| 提交 | 项 | 内容 |
+|---|---|---|
+| d03c4dbb | 1 | 接力连接的写错误终止 tunnel 重试 |
+| 796c8ef5 | 2、13 | 完整 ServerHello 才算赢；全部失败时由 a0 应答 |
+| f78b559e | 3 | 按目标或拨号时到达的策略节点终止计划 |
+| b8d6d353 | 8 | rx url-test 的 pin 归一把锁；选路代次 |
+| 72731305 | 4 | 回归连胜绑定路径；内层确认后才发布 Good |
+| 3ce029de | 5 | 验证的对照是另一条路径，探测前冻结 |
+| ac195de2 | 6 | 计划只含合格成员；登记时看降级状态 |
+| f64e01e7 | 7 | 探测不留痕迹；验证要 204 |
+| e90d5cc8 | 9 | 退役的 fallback 不再订阅内层 |
+| 0c9a9af9 | 10 | 已建立的接力连接释放组和输家 |
+| ddf816e9 | 11 | 一个组的验证工作有界 |
+| ded5d615 | 12 | GroupBase 计数无竞争，健康检查在锁外 |
+| 1e4bb07d | 14 | TFO 拨号中被关闭时关闭晚到的连接 |
+
+### 必修项
+
+1. **部分预写后 tunnel 重试并重发**（严重）
+   - 修正：功能开启时，接力连接 `Write` 的错误一律包装成 `rxNoRetryError`。
+     - 它 `Unwrap() []error` 返回 `C.ErrRXNoRetry` 和原错误，`Timeout()` 沿用原错误。
+     - 返回的计数是实际写出的字节数（`rxWrittenOf`；flush 失败时按 `flushLeft` 计）。
+   - `tunnel.shouldStopRetry` 遇到 `C.ErrRXNoRetry` 即停止。
+   - 功能关闭时不经过接力包装器，行为与上游相同。
+   - 测试：TestRXRelayWriteErrorStopsRetry、TestRXNoRetryStopsRetry（tunnel）。
+2. **截断的 ServerHello 赢下竞速**（严重），以及第 13 项
+   - 修正：`rxJudgeReply` 跨记录收齐握手字节，结果分三种：收齐、无效、需要更多。
+     - 收齐：类型 2（ServerHello，含 HelloRetryRequest），长度在 38 B 到 8 KiB 之间，且能完整解析（扩展向量恰好结束在消息体末尾）。
+     - 无效：alert、非握手记录、长度越界、解析失败。
+     - 需要更多：还没收齐。
+   - `rxReadReply` 在截止内增量读取，直到有结论。
+   - 提前关闭或出错、只收到部分回复的路线算失败，部分回复不算证据。见证尝试（输掉竞速后在自身预算内继续跑）拿不到完整回复（含提前关闭）时才构成证据；收到有结论的回复，无论有效还是无效，都撤销证据。
+   - 定路时，预读的字节和终止错误按序交付：先交付缓冲（`pending`），再交付一次错误（`readErr`）。
+   - ClientHello 一侧同样要求扩展向量恰好耗尽消息体，否则视为格式错误，不重放。
+   - 第 13 项：全部尝试失败时，先看有没有到达策略节点的尝试；再看 a0 是否有回复字节，有则按 Fallback 模式定到 a0，交付 a0 自己的回复和错误；否则返回包装了 a0 错误的失败。不再交付后序路线的 alert。
+   - 测试：TestRXJudgeReply、TestRXRelayTruncatedServerHello、TestRXRelayReplyWithError、TestRXRelayFirstAttemptAnswersWhenAllFail、TestRXClassifyHelloTrailingBytes。
+   - 测试夹具 `rxServerHello` 改为一个合法的 47 字节 ServerHello。
+3. **按目标避让选中的 REJECT 被外层跳过**（严重）
+   - `expand` 在应用目标避让之后，看实际候选的首个叶子；它是策略节点时计划在此截断。
+   - 不透明成员（Select 等）在拨号成功后用 `rxConnIsPolicy` 检查：看连接的 `Chains()[0]` 是否为 REJECT / REJECT-DROP / PASS / COMPATIBLE，或是在成员子树内（深度 ≤4）找到的策略节点。
+   - 是策略时该尝试进入 `rxAtPolicy` 状态：截断计划，取消后序尝试；前面没有仍在进行的尝试时立即按 `rxCommitPolicy` 定路。
+   - 策略定路不记承载、不发证据，所有已保留的字节都写给它（与 Direct 定路相同）。
+   - rx7 内层 failover 的 `rxFailoverAllowed` 也排除策略节点。
+   - 测试：TestRXRelayPolicyAtDialTime。REJECT 连接的 `Write` 返回 `io.EOF`，tunnel 按 REJECT 链处理，与上游相同。
+4. **回归连胜跨路径拼接，外层先于内层发布**（重要）
+   - 连胜绑定 `rxRegKey{叶子, 选路代次, 组代次}`。路径变化（换叶子、换 pin、provider 换节点）时连胜清零，旧计数不续。
+   - 最后一轮通过后，先调用 `rxCommitLeaf`，再确认内层的 `rxFirstLeaf()` 正是本轮的叶子，并在锁内复核，才发布 Good。内层拒绝时连胜清零，不发布。
+   - hold 与 120/300/600 s 退避不变。
+   - 测试：TestRXRegressStreakBoundToPath；TestRXRegressLeafChangeAndCue 按"清零"的新语义调整。
+5. **验证的自我对照**（严重）
+   - 探测前冻结被测成员的路径和对照列表。
+   - 对照只取：排在后面的成员（救援成员优先）、当前合格、叶子不与被测成员的任何路径共享。
+   - 出结论时复核：成员仍在、被测路径未变、对照路径未变。任何一项变化都视为"不可判定"，保持原状态。
+   - 测试：TestRXDegradeControlIsIndependent（共享叶子不能当自己的对照）。
+6. **计划里混入可疑、Degraded 或被避让的成员**（重要）
+   - 有合格成员时，计划只含合格成员；全员不合格时才用全部成员兜底（替代 §3.6）。
+   - `addWaiting` 在锁内检查成员状态，成员已 Degraded 时返回 false，尝试立即按"已证实为坏"推进，不会错过降级时复制的等待名单。
+   - 测试：TestRXPlanEligibleOnly、TestRXRelayLateRegistrationAdvances；TestRXRegressLaterMemberEligibleAgain 的期望改为 [m1, m3]。
+7. **带探测标记的拨号改变业务状态**（重要）
+   - 带探测标记的拨号：不记最后承载，不做 Unknown→Good，不调用 `onDialFailed` / `onDialSuccess`。Fallback 和 rx url-test 都如此（url-test 只在 rx 开启时改变，关闭时与上游相同）。
+   - 验证与回归探测一律要求 204（替代 §3.7）。
+   - 测试：TestRXProbeDialsLeaveNoTrace。
+8. **ForceSet 与回归提交在 `u.selected` 上的竞争**（重要）
+   - rx url-test 的 pin 写入（`ForceSet` → `setPin`）、回归提交和所有读取（含 JSON 的 `fixed` 字段，经 `selectedName()`）都在 `r.mu` 下。
+   - pin 改变或 fast 节点改变时，选路代次 `selGen` 加一，候选快照随之失效。
+   - rx 关闭时 ForceSet 走上游原路径。
+   - 测试：TestRXURLTestPinSynchronised。变异检查：撤回 ForceSet 的修改，-race 报竞争。
+9. **退役后重新订阅**（重要）
+   - `listenTo` 在已退役或已订阅时直接返回。订阅之后复核：此时已退役或该成员已被移除，就撤回订阅（`rxUnlisten`）。
+   - `observe` 在成员变化时取消不再是成员的 url-test 的订阅（在锁外进行）。
+   - 测试：TestRXRetiredFallbackDoesNotListen。
+10. **长连接保留已关闭的首路和旧配置对象**（重要）
+    - 定路后 `cur` 指向赢家。
+    - 尝试自带 `s` 引用，连接记录 `name`、`step`，用于日志和时槽。
+    - 迟到归责、见证者、Close 全部结束后（`holds` 归零），释放：组引用、chains、已报告列表、计划，以及赢家对组和候选的引用；`attempts` 只留赢家。
+    - pass 阶段的 `AppendToChains` 不再写入 `c.chains`。
+    - 测试：TestRXRelayReleasesAfterBlame。
+
+### 建议修复项
+
+11. **验证工作有界**
+    - 每组最多 2 个验证同时进行（`rxVerifyParallel`），其余排队，退役时清空队列及其 verifying 标记。
+    - 对照测量按（叶子、选路代次、组代次）缓存 15 s（`rxControlReuse`），同一轮里多个成员共用。
+    - 测试：TestRXVerificationWorkBounded；"不合格"子测试把时钟推进 1 min，避免复用缓存中 m3 的结果。
+12. **GroupBase failedTimes / failedTesting 竞争**（上游既有，接力放大）
+    - `countFailure`：`onDialFailed` 的计数逻辑原样搬入，在锁内执行。它需要的健康检查在锁释放后才跑，并发的拨号结果不再排在网络调用后面。
+    - `healthCheck`：用一次 `CompareAndSwap` 领取，两个调用者不会同时测 provider；`failedTimes` 在锁内清零。
+    - `onDialSuccess`：取锁（锁只是短暂持有，不跨健康检查）。
+    - 接力的 `rxOnDialSuccess`（TryLock）随之删除。
+    - 与上游的差别：健康检查进行中，其他失败照常计数，到阈值时触发的检查因领取失败直接返回；检查完成后计数清零。上游在这期间让这些失败排队等锁，检查结束后再计入。
+    - 测试：TestRXGroupBaseCountersRace（-race）、TestRXGroupBaseHealthCheckOutsideLock、TestRXGroupBaseHealthCheckClaimedOnce。三者在修正前都失败。最后一个用自旋屏障让 8 个调用者几乎同时进入，修正前每次都失败（观测到最多 3–7 个并发）。
+    - 没有改：`URLTest.healthCheck` 在另一轮检查进行中时仍会调用 `rxAfterHealthCheck`，读到的是上一轮的存活状态。影响仅是可能重复一次线索，可接受。
+13. 见第 2 项。
+14. **TFO 晚到的连接**
+    - `tfoConn` 用一个 mutex 排定 Close 与连接发布的先后。
+    - Close 之后才到的连接立即关闭，首次写返回 `io.ErrClosedPipe`。
+    - 其他读取都经 `conn()`。行为无其他变化。
+    - 测试：TestRXTFOCloseDuringDial（修正前写成功、连接未关）、TestRXTFOCloseRacesPublish（修正前 -race 报竞争）、TestRXTFOWriteWithoutClose（对照）。
+
+### 只记录、不改
+
+- **空预写 `Write(nil)` 提前定路**（§3.5）。
+  - 场景：tunnel 先 peek 客户端 200 ms；客户端这段时间没发数据，而出站需要握手时，tunnel 调用 `Write(nil)` 让出站完成握手。接力包装器在定路前总报告需要握手，所以这次空写会把连接定到首路。ClientHello 晚于 200 ms 到达的连接因此没有接力。
+  - 不改的原因：
+    - 包装器无法区分两种空写：一种是首路真的需要握手（服务器先发言的协议，如 SMTP、SSH，靠这次空写建立远端连接，服务器的问候才能流回）；另一种只是接力包装器自己的需要。
+    - 若推迟到客户端数据到达再决定，服务器先发言的连接会卡到超时。
+    - 正常客户端在 TCP 建立后几毫秒内就会发出 ClientHello，200 ms 后才发的情况少见。
+
+### 推迟项（不在本轮清单内）
+
+- **pin 代次不约束在途计划**（评审 §4 第三条）：旧计划在 pin 改变后仍可能用原首路定路并记承载。现在的选路代次只用于回归和验证。要彻底处理，需要在启动、定路、发布三处校验同一代次，并为已交付字节的连接设计"保留字节流、禁止过期归责"的规则，改动面大，留待下一轮。
+- **重载时显式停止旧 provider 的后台任务**（评审 §3 第二条后半）：第 10 项已释放连接对组的引用，旧 provider 随之可被回收；但没有加显式停止。
+- **WireGuard 独立 bind 丢失探测标记**（评审 §4 第四条后半）：后台 context 出发的底层 UDP 拿不到标记，探测结果可能经过另一条路径。没有修改，频率未测。
+
+### 测试结果（1e4bb07d）
+
+```
+$ go build ./...                                                    # 通过
+$ go vet ./adapter/... ./tunnel/... ./constant/... ./component/dialer/...   # 通过
+$ go test -race -count=1 ./adapter/... ./tunnel/... ./constant/... ./component/dialer/...
+ok  	github.com/metacubex/mihomo/adapter	1.048s
+ok  	github.com/metacubex/mihomo/adapter/inbound	1.011s
+ok  	github.com/metacubex/mihomo/adapter/outbound	1.010s
+ok  	github.com/metacubex/mihomo/adapter/outboundgroup	47.902s
+ok  	github.com/metacubex/mihomo/adapter/provider	1.015s
+ok  	github.com/metacubex/mihomo/tunnel	1.008s
+ok  	github.com/metacubex/mihomo/tunnel/statistic	1.016s
+ok  	github.com/metacubex/mihomo/constant	1.008s
+ok  	github.com/metacubex/mihomo/component/dialer	1.211s
+$ go test -race -count=3 ./adapter/outboundgroup/
+ok  	github.com/metacubex/mihomo/adapter/outboundgroup	141.985s
+```
+
+仍未验证：真实节点、真实路由器、真实 TFO 内核路径（TFO 修正只用受控拨号测过）。

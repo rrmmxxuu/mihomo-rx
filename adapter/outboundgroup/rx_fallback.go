@@ -568,13 +568,20 @@ func (s *rxFb) plan(metadata *C.Metadata, target string, udp bool) (cands []rxCa
 	if len(order) == 0 {
 		return nil, gen, false
 	}
-	per := make([][]rxCand, len(order))
+	per := make([][]rxCand, 0, len(order))
 	for i, m := range order {
 		n := 1
 		if i == 0 || len(order) < rxPlanMax {
 			n = 2
 		}
-		per[i] = s.expand(m, metadata, n, udp)
+		cands, policy := s.expand(m, metadata, n, udp)
+		if policy { // the member's answer for this target is a policy: it ends there
+			break
+		}
+		per = append(per, cands)
+	}
+	if len(per) == 0 {
+		return nil, gen, false
 	}
 	cands = make([]rxCand, 0, rxPlanMax)
 	add := func(c rxCand) {
@@ -606,12 +613,16 @@ func (s *rxFb) plan(metadata *C.Metadata, target string, udp bool) (cands []rxCa
 	return cands, gen, true
 }
 
-// expand returns up to n attempts for member m.
-func (s *rxFb) expand(m C.Proxy, metadata *C.Metadata, n int, udp bool) []rxCand {
+// expand returns up to n attempts for member m. policy is true when m's answer for the
+// connection (its url-test's choice after the target's avoidance) is a policy.
+func (s *rxFb) expand(m C.Proxy, metadata *C.Metadata, n int, udp bool) (cands []rxCand, policy bool) {
 	if u, ok := m.Adapter().(*URLTest); ok && u.rx != nil {
 		s.listenTo(u)
 		if u.rxExpandable() {
 			leaves := u.rxCandidates(metadata, n, udp)
+			if len(leaves) > 0 && rxIsPolicy(leaves[0]) {
+				return nil, true
+			}
 			out := make([]rxCand, 0, len(leaves))
 			for _, leaf := range leaves {
 				if rxIsPolicy(leaf) {
@@ -620,11 +631,11 @@ func (s *rxFb) expand(m C.Proxy, metadata *C.Metadata, n int, udp bool) []rxCand
 				out = append(out, rxCand{member: m, leaf: leaf, inner: u, url: u.testUrl})
 			}
 			if len(out) > 0 {
-				return out
+				return out, false
 			}
 		}
 	}
-	return []rxCand{{member: m, leaf: m, url: s.f.testUrl}}
+	return []rxCand{{member: m, leaf: m, url: s.f.testUrl}}, false
 }
 
 // listenTo subscribes to group-wide notices of an inner rx url-test.
@@ -687,6 +698,40 @@ func rxIsPolicy(p C.Proxy) bool {
 		}
 	}
 	return false
+}
+
+// rxConnIsPolicy reports whether a connection an attempt dialed through member came
+// from a policy (an opaque member can reach REJECT at dial time, per target): its first
+// chain entry, the node, is a built-in policy or a policy among member's nodes.
+func rxConnIsPolicy(member C.Proxy, conn C.Conn) bool {
+	chains := conn.Chains()
+	if len(chains) == 0 {
+		return false
+	}
+	switch name := chains[0]; name {
+	case "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE":
+		return true
+	default:
+		p := rxFindNode(member, name, 4)
+		return p != nil && rxIsPolicy(p)
+	}
+}
+
+// rxFindNode finds the proxy called name in p's groups, at most depth levels down.
+func rxFindNode(p C.Proxy, name string, depth int) C.Proxy {
+	if p.Name() == name {
+		return p
+	}
+	g, ok := p.Adapter().(ProxyGroup)
+	if !ok || depth == 0 {
+		return nil
+	}
+	for _, q := range g.Proxies() {
+		if r := rxFindNode(q, name, depth-1); r != nil {
+			return r
+		}
+	}
+	return nil
 }
 
 // --- dial entry points --------------------------------------------------------------

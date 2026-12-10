@@ -83,6 +83,7 @@ const (
 	rxAtTimedOut  // the plan's deadline passed
 	rxAtCancelled // stopped by the coordinator
 	rxAtWitness   // lost, but kept until its own budget ends to prove or clear its node
+	rxAtPolicy    // its member answered with a policy (REJECT...): the plan ends there
 )
 
 func (s rxAtState) live() bool { return s <= rxAtReading }
@@ -126,6 +127,7 @@ const (
 	rxCommitValid    rxCommitMode = iota // a ServerHello won the race
 	rxCommitDirect                       // nothing to replay: the route that connected first
 	rxCommitFallback                     // no valid reply anywhere: the first that answered
+	rxCommitPolicy                       // a member's policy answer (REJECT...) is the group's
 )
 
 // rxRec is an attempt as it stood when the winner was fixed, for the proofs.
@@ -432,6 +434,11 @@ func (c *rxRelayConn) endedLocked(a *rxAttempt, now time.Time) func() {
 // before its route closed), then its error; with no answer at all, its error, in one
 // that stops the tunnel's own retry.
 func (c *rxRelayConn) exhaustLocked(now time.Time) func() {
+	for _, a := range c.attempts {
+		if a.state == rxAtPolicy { // the group's answer after the routes before it failed
+			return c.commitLocked(a, rxCommitPolicy, now)
+		}
+	}
 	if a0 := c.attempts[0]; len(a0.reply) > 0 && a0.conn != nil {
 		post := c.commitLocked(a0, rxCommitFallback, now)
 		return func() {
@@ -568,6 +575,10 @@ func (c *rxRelayConn) run(a *rxAttempt) {
 		return
 	}
 	a.conn, a.connected, a.state = conn, true, rxAtConnected
+	if rxConnIsPolicy(a.cand.member, conn) {
+		c.unlock(c.policyLocked(a, now))
+		return
+	}
 	if c.phase == rxRlDialing {
 		c.cur, c.phase = a, rxRlIdle
 		c.bumpLocked()
@@ -584,6 +595,50 @@ func (c *rxRelayConn) run(a *rxAttempt) {
 	c.unlock(nil)
 	if armed {
 		c.service(a)
+	}
+}
+
+// policyLocked: a's member answered with a policy (REJECT, an opaque member reaching it
+// at dial time). That is where the group's answer ends: no attempt after a, and a is
+// the answer unless an earlier attempt still wins. It is never replayed to, never
+// blamed and blames nobody.
+func (c *rxRelayConn) policyLocked(a *rxAttempt, now time.Time) func() {
+	a.state, a.end = rxAtPolicy, now
+	c.endLocked(a)
+	if len(c.plan) > a.idx+1 {
+		c.plan = c.plan[:a.idx+1]
+	}
+	var cancels []context.CancelFunc
+	var closes []io.Closer
+	curGone := false
+	for _, b := range c.attempts[a.idx+1:] {
+		cancels = append(cancels, b.cancel)
+		if b.state.live() {
+			b.state, b.end = rxAtCancelled, now
+			c.endLocked(b)
+		}
+		if b.conn != nil && !b.connClosed {
+			b.connClosed = true
+			closes = append(closes, b.conn)
+		}
+		curGone = curGone || b == c.cur
+	}
+	stop := func() {
+		for _, cancel := range cancels {
+			cancel()
+		}
+		for _, cl := range closes {
+			_ = cl.Close()
+		}
+	}
+	if !curGone && c.liveLocked() { // an earlier attempt may still win
+		c.bumpLocked()
+		return stop
+	}
+	post := c.commitLocked(a, rxCommitPolicy, now)
+	return func() {
+		stop()
+		post()
 	}
 }
 
@@ -676,7 +731,7 @@ func rxReadReply(conn net.Conn) ([]byte, rxReplyVerdict, error) {
 // and gets the chains of the callers above; the rest are cancelled and closed by post.
 func (c *rxRelayConn) commitLocked(w *rxAttempt, mode rxCommitMode, now time.Time) func() {
 	var recs []rxRec
-	if mode != rxCommitFallback && len(c.attempts) > 1 {
+	if (mode == rxCommitValid || mode == rxCommitDirect) && len(c.attempts) > 1 {
 		recs = make([]rxRec, len(c.attempts))
 		for i, a := range c.attempts {
 			recs[i] = c.recLocked(a)
@@ -697,7 +752,7 @@ func (c *rxRelayConn) commitLocked(w *rxAttempt, mode rxCommitMode, now time.Tim
 	// fixed without a race (it never saw the kept ClientHello prefix), the bytes after
 	// the ClientHello for a race winner. They go out first, once, in order (flushUnsent).
 	var unsent []byte
-	if mode == rxCommitDirect {
+	if mode == rxCommitDirect || mode == rxCommitPolicy { // never saw the kept bytes
 		unsent = append(c.hello, c.extra...)
 	} else {
 		unsent = c.extra
@@ -790,7 +845,7 @@ func (c *rxRelayConn) commitLocked(w *rxAttempt, mode rxCommitMode, now time.Tim
 			}
 			c.wmu.Unlock()
 		}
-		if mode != rxCommitFallback {
+		if mode == rxCommitValid || mode == rxCommitDirect {
 			c.s.carried(w.cand.member)
 			c.s.f.rxOnDialSuccess()
 		}

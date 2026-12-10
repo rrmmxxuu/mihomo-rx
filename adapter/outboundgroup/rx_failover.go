@@ -449,7 +449,8 @@ func rxPrefixKey(ip netip.Addr) string {
 // covers them), not for a pinned member, and only with another member to go to. Not
 // either for one attempt of an outer fallback's relay plan (rx8): that plan races it.
 func (u *URLTest) rxFailoverAllowed(ctx context.Context, proxy C.Proxy) bool {
-	return !C.RXCoordinatedFrom(ctx) && u.rxAvoidAllowed(ctx, proxy)
+	// rx8: a policy (REJECT...) is the group's answer, never a failed route to relay past
+	return !C.RXCoordinatedFrom(ctx) && u.rxAvoidAllowed(ctx, proxy) && !rxIsPolicy(proxy)
 }
 
 // rxAvoidAllowed is rxFailoverAllowed for per-target avoidance, which an outer relay

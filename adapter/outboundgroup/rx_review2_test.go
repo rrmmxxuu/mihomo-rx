@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/adapter"
+	"github.com/metacubex/mihomo/adapter/outbound"
 	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/stretchr/testify/assert"
@@ -292,4 +294,73 @@ func TestRXClassifyHelloTrailingBytes(t *testing.T) {
 	kind, _, _, why := rxClassifyHello(h)
 	assert.Equal(t, rxHelloNo, kind)
 	assert.Equal(t, "malformed ClientHello", why)
+}
+
+// rxRejectLeaf is an opaque member whose current answer for every target is the built-in
+// REJECT (a Select or a nested group would reach it at dial time).
+func rxRejectLeaf(name string) *rxNode2 {
+	r := outbound.NewReject()
+	return rxLeaf(name, func(ctx context.Context, m *C.Metadata) (net.Conn, error) {
+		return r.DialContext(ctx, m)
+	}, 100)
+}
+
+// Review 2, item 3: a policy reached through the target's avoidance inside an inner
+// url-test, or through an opaque member at dial time, ends the plan as the group's
+// answer: no later member is dialed, nobody is blamed.
+func TestRXRelayPolicyAtDialTime(t *testing.T) {
+	t.Run("an inner url-test avoids its node for the target and picks REJECT", func(t *testing.T) {
+		ok := rxServe(t, rxTLSServer(0))
+		l1 := rxLeaf("l1", rxTo(ok), 100)
+		inner, m1 := rxInner(t, "m1", l1, adapter.NewProxy(outbound.NewReject()))
+		inner.rx.mu.Lock()
+		inner.rx.targetFails[rxMetaTarget] = map[C.Proxy]time.Time{l1: time.Now()}
+		inner.rx.mu.Unlock()
+		m2 := rxLeaf("m2", rxTo(ok), 100)
+		f, s := rxFbGroup(t, rxRelayOpt, m1, m2)
+		_, _, planned := s.plan(rxMeta(t), rxMetaTarget, false)
+		assert.False(t, planned, "REJECT is the first member's answer: upstream behaviour")
+		c, err := f.DialContext(context.Background(), rxMeta(t))
+		if err == nil {
+			_ = c.SetDeadline(time.Now().Add(time.Second))
+			_, _ = c.Write(rxClientHello(false, 0))
+			_, _ = c.Read(make([]byte, 8))
+			_ = c.Close()
+		}
+		assert.Zero(t, m2.dials.Load(), "the REJECT was passed by")
+		assert.Zero(t, l1.dials.Load())
+	})
+	t.Run("an opaque first member answers REJECT", func(t *testing.T) {
+		ok := rxServe(t, rxTLSServer(0))
+		m1 := rxRejectLeaf("m1")
+		m2 := rxLeaf("m2", rxTo(ok), 100)
+		f, s := rxFbGroup(t, rxRelayOpt, m1, m2)
+		c, err := f.DialContext(context.Background(), rxMeta(t))
+		require.NoError(t, err)
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		_, err = c.Write(rxClientHello(false, 0))
+		assert.ErrorIs(t, err, io.EOF, "REJECT's own answer (the tunnel takes it as upstream does)")
+		assert.Contains(t, c.Chains(), "REJECT")
+		time.Sleep(rxFast.t0Max + 2*rxFast.step)
+		assert.Zero(t, m2.dials.Load(), "nothing after the policy")
+		assert.Zero(t, rxAvoidEntries(s))
+	})
+	t.Run("a later opaque member answers REJECT", func(t *testing.T) {
+		ok, hole := rxServe(t, rxTLSServer(0)), rxServe(t, rxBlackhole)
+		m1 := rxLeaf("m1", rxTo(hole), 100)
+		m2 := rxRejectLeaf("m2")
+		m3 := rxLeaf("m3", rxTo(ok), 100)
+		f, s := rxFbGroup(t, rxRelayOpt, m1, m2, m3)
+		c, err := f.DialContext(context.Background(), rxMeta(t))
+		require.NoError(t, err)
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		_, err = c.Write(rxClientHello(false, 0))
+		assert.ErrorIs(t, err, io.EOF, "m1 never answered: the group's answer is m2's REJECT")
+		assert.Contains(t, c.Chains(), "REJECT")
+		assert.Zero(t, m3.dials.Load(), "nothing after the policy")
+		time.Sleep(50 * time.Millisecond)
+		assert.Zero(t, rxAvoidEntries(s), "a REJECT proves nothing")
+	})
 }

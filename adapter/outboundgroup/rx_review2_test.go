@@ -471,3 +471,48 @@ func TestRXRegressStreakBoundToPath(t *testing.T) {
 		assert.Equal(t, 1, st.regPasses)
 	})
 }
+
+// Review 2, item 5: the control of a verification is another path, fixed before the
+// probes: a later, eligible member on a different node; a change of either side before
+// the verdict changes nothing.
+func TestRXDegradeControlIsIndependent(t *testing.T) {
+	t.Run("a node shared with the later member is no control", func(t *testing.T) {
+		x := rxLeaf("x", rxRefused, 100)
+		_, m1 := rxInner(t, "m1", x)
+		_, m2 := rxInner(t, "m2", x)
+		e := newRXDeg(t, rxDegOpt, m1, m2)
+		var calls atomic.Int32
+		e.s.probe = func(ctx context.Context, p C.Proxy, d time.Duration) (uint16, error) {
+			if p.Name() == "x" && calls.Add(1) == 1 {
+				return 0, errors.New("a passing hiccup")
+			}
+			return 90, nil
+		}
+		e.cue(m1, nil)
+		assert.NotEqual(t, rxDegraded, e.member(m1).state, "x failed, then x passed: no evidence against m1")
+	})
+	t.Run("a member that is not eligible is no control", func(t *testing.T) {
+		m1, m2, m3 := rxLeaf("m1", rxRefused, 100), rxLeaf("m2", rxRefused, 100), rxLeaf("m3", rxRefused, 100)
+		e := newRXDeg(t, rxDegOpt, m1, m2, m3)
+		e.pr.set("m3", 80)
+		e.degradeNow(m2, "m2")
+		e.pr.set("m1", 0, "m2", 80, "m3", 0)
+		e.cue(m1, nil)
+		assert.NotEqual(t, rxDegraded, e.member(m1).state, "degraded m2 passing proves nothing")
+	})
+	t.Run("the control's path changes while it is measured", func(t *testing.T) {
+		c1, c2 := rxLeaf("c1", rxRefused, 100), rxLeaf("c2", rxRefused, 200)
+		inner2, m2 := rxInner(t, "m2", c1, c2)
+		m1 := rxLeaf("m1", rxRefused, 100)
+		e := newRXDeg(t, rxDegOpt, m1, m2)
+		e.pr.set("m1", 0, "c1", 80, "c2", 80)
+		g := e.pr.gate("c1")
+		e.s.cue(m1, "test cue", nil)
+		for n := ""; n != "c1"; n = <-e.pr.entered {
+		}
+		require.True(t, inner2.rxCommitLeaf(c2))
+		close(g)
+		e.waitVerify()
+		assert.NotEqual(t, rxDegraded, e.member(m1).state, "the control measured is no longer m2's path")
+	})
+}

@@ -383,7 +383,10 @@ func (s *rxFb) verify(m C.Proxy, id, gen uint64, why string, rescuer C.Proxy) {
 		defer s.verifyDone()
 	}
 	limit := 2 * s.goodDelay
+	// both sides are fixed before any probe: m's paths, and the controls it may be
+	// compared with (later, eligible members on other nodes)
 	paths := s.paths(m, 2)
+	controls := s.controls(m, rescuer, paths)
 	results := make([]rxMeasured, len(paths))
 	var wg sync.WaitGroup
 	for i, p := range paths {
@@ -396,21 +399,28 @@ func (s *rxFb) verify(m C.Proxy, id, gen uint64, why string, rescuer C.Proxy) {
 		}()
 	}
 	wg.Wait()
-	bad, decidable := 0, len(paths) > 0
+	bad := 0
 	for _, r := range results {
-		if !s.stillOn(m, r.path, false) {
-			decidable = false
-		}
 		if !r.within(limit) {
 			bad++
 		}
 	}
-	confirmed := decidable && bad == len(paths) && s.ctx.Err() == nil
+	confirmed := len(paths) > 0 && bad == len(paths) && s.ctx.Err() == nil
 
-	var control C.Proxy
+	var control *rxControl
 	var controlRes rxMeasured
 	if confirmed {
-		control, controlRes = s.findControl(m, rescuer, limit)
+		control, controlRes = s.findControl(controls, limit)
+	}
+	// the verdict holds only for the paths measured: m still the member, on the same
+	// nodes and selection, the control on its path
+	decidable := len(paths) > 0 && rxIsMember(m, s.f.GetProxies(false))
+	for _, p := range paths {
+		decidable = decidable && s.stillOn(m, p, false)
+	}
+	if control != nil && !s.stillOn(control.p, control.path, true) {
+		control = nil
+		decidable = false
 	}
 
 	now := s.now()
@@ -421,7 +431,7 @@ func (s *rxFb) verify(m C.Proxy, id, gen uint64, why string, rescuer C.Proxy) {
 		return
 	}
 	ms.verifying = false
-	if s.gen != gen || s.retired || s.ctx.Err() != nil || !confirmed || control == nil {
+	if s.gen != gen || s.retired || s.ctx.Err() != nil || !decidable || !confirmed || control == nil {
 		ms.refutedAt = now
 		if decidable && bad < len(paths) && s.gen == gen && ms.state == rxUnknown {
 			ms.state = rxGood
@@ -455,15 +465,22 @@ func (s *rxFb) verify(m C.Proxy, id, gen uint64, why string, rescuer C.Proxy) {
 		parts[i] = r.String()
 	}
 	log.Infoln("[SmartLite] %s: %s degraded (%s, verified: %d/%d failed [%s], control %s %s), back in %ds at the earliest",
-		s.f.Name(), m.Name(), why, bad, len(paths), strings.Join(parts, ", "), control.Name(), controlRes, int(hold.Seconds()))
+		s.f.Name(), m.Name(), why, bad, len(paths), strings.Join(parts, ", "), control.p.Name(), controlRes, int(hold.Seconds()))
 	if startSched {
 		go s.schedule()
 	}
 }
 
-// findControl measures later members, the rescuer first, one at a time, until one
-// passes within limit.
-func (s *rxFb) findControl(m, rescuer C.Proxy, limit time.Duration) (C.Proxy, rxMeasured) {
+// rxControl is a later member and the path it was on when a verification began.
+type rxControl struct {
+	p    C.Proxy
+	path rxPath
+}
+
+// controls lists, before any probe, the members a verification of m may use as control:
+// later in order (the rescuer first), eligible (§3: not degraded, not being verified,
+// Unknown only when alive), and on a node none of m's paths uses.
+func (s *rxFb) controls(m, rescuer C.Proxy, mine []rxPath) []rxControl {
 	proxies := s.f.GetProxies(false)
 	pos := -1
 	for i, p := range proxies {
@@ -473,7 +490,7 @@ func (s *rxFb) findControl(m, rescuer C.Proxy, limit time.Duration) (C.Proxy, rx
 		}
 	}
 	if pos < 0 {
-		return nil, rxMeasured{}
+		return nil
 	}
 	later := proxies[pos+1:]
 	order := make([]C.Proxy, 0, len(later))
@@ -485,15 +502,45 @@ func (s *rxFb) findControl(m, rescuer C.Proxy, limit time.Duration) (C.Proxy, rx
 			order = append(order, p)
 		}
 	}
-	for _, p := range order {
+	views := s.views(order)
+	now := s.now()
+	s.mu.Lock()
+	eligible := order[:0:0]
+	for _, v := range views {
+		if s.eligibleLocked(v, "", now) {
+			eligible = append(eligible, v.p)
+		}
+	}
+	s.mu.Unlock()
+	out := make([]rxControl, 0, len(eligible))
+	for _, p := range eligible {
+		path := s.firstPath(p)
+		shared := false
+		for _, q := range mine {
+			if q.leaf == path.leaf || q.leaf.Name() == path.leaf.Name() {
+				shared = true // the same node is no control for itself
+				break
+			}
+		}
+		if !shared {
+			out = append(out, rxControl{p: p, path: path})
+		}
+	}
+	return out
+}
+
+// findControl measures the controls one at a time, in order, until one passes within
+// limit on the path it was fixed with.
+func (s *rxFb) findControl(controls []rxControl, limit time.Duration) (*rxControl, rxMeasured) {
+	for i := range controls {
 		if s.ctx.Err() != nil {
 			break
 		}
-		path := s.firstPath(p)
-		d, err := s.measure(path.leaf)
-		r := rxMeasured{path: path, delay: d, err: err}
-		if r.within(limit) {
-			return p, r
+		c := &controls[i]
+		d, err := s.measure(c.path.leaf)
+		r := rxMeasured{path: c.path, delay: d, err: err}
+		if r.within(limit) && s.stillOn(c.p, c.path, true) {
+			return c, r
 		}
 	}
 	return nil, rxMeasured{}

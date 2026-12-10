@@ -706,6 +706,9 @@ func (c *rxRelayConn) commitLocked(w *rxAttempt, mode rxCommitMode, now time.Tim
 			closes = append(closes, a.conn)
 		}
 	}
+	// an established connection keeps only its winner: losers are closed (or witnesses
+	// that end by themselves) and the plan is used up
+	c.attempts, c.plan = []*rxAttempt{w}, nil
 	conn := w.conn
 	_ = conn.SetDeadline(time.Time{})
 	if !c.readDL.IsZero() {
@@ -798,7 +801,7 @@ func (c *rxRelayConn) witnessDone(a *rxAttempt, proven bool, err error) {
 	}
 	wit := c.wit
 	var settle func()
-	if wit != nil && !c.closed {
+	if wit != nil {
 		r := &wit.recs[a.idx]
 		r.state, r.end, r.err, r.connected = a.state, a.end, err, a.connected
 		if wit.n--; wit.n == 0 {
@@ -1202,6 +1205,11 @@ func (c *rxRelayConn) Close() error {
 	var cancels []context.CancelFunc
 	var closes []io.Closer
 	for _, a := range c.attempts {
+		if a.state == rxAtWitness {
+			// the race is over: a witness's evidence does not depend on the client, so
+			// it runs to the end of its budget (at most T0) and closes itself
+			continue
+		}
 		cancels = append(cancels, a.cancel)
 		if a.state.live() {
 			a.state, a.end = rxAtCancelled, now
@@ -1215,7 +1223,7 @@ func (c *rxRelayConn) Close() error {
 	if c.timer != nil {
 		c.timer.Stop()
 	}
-	c.hello, c.extra, c.pending, c.late, c.wit, c.onRoute = nil, nil, nil, nil, nil, nil
+	c.hello, c.extra, c.pending, c.late, c.onRoute = nil, nil, nil, nil, nil
 	c.bumpLocked()
 	c.unlock(func() {
 		for _, cancel := range cancels {

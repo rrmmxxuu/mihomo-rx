@@ -53,6 +53,11 @@ func rxClassifyHello(b []byte) (kind rxHelloKind, n int, need int, why string) {
 			if need == 0 && off == 0 {
 				return rxHelloMore, 0, 0, ""
 			}
+			if msgLen >= 0 { // the rest of the message in one more record, at least
+				if est := off + 5 + msgLen - len(msg); est > need && est <= rxFailoverBufCap {
+					need = est
+				}
+			}
 			return rxHelloMore, 0, need, ""
 		}
 		h := b[off : off+5]

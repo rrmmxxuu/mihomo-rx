@@ -569,9 +569,20 @@ func (s *rxFb) regressRound() bool {
 		return true
 	}
 	var degraded []C.Proxy
+	current := make(map[string]struct{}, len(proxies))
 	for _, p := range proxies {
+		current[p.Name()] = struct{}{}
 		if m := s.peekLocked(p); m != nil && m.state == rxDegraded {
 			degraded = append(degraded, p)
+		}
+	}
+	// members that left the group (or were replaced by a provider update) keep no
+	// state, so they cannot keep the scheduler running
+	for name, m := range s.members {
+		if _, ok := current[name]; !ok {
+			delete(s.members, name)
+		} else if m.state == rxDegraded && !rxIsMember(m.p, proxies) {
+			delete(s.members, name)
 		}
 	}
 	gen := s.gen
@@ -581,16 +592,22 @@ func (s *rxFb) regressRound() bool {
 	}
 
 	var wg sync.WaitGroup
-	for _, p := range degraded { // front members first; measure() limits the concurrency
-		if s.ctx.Err() != nil {
-			break
+	// front members first: a probe slot of the group is taken in order before the
+	// member's probe starts (at most two of the group run at once)
+probes:
+	for _, p := range degraded {
+		select {
+		case s.sem <- struct{}{}:
+		case <-s.ctx.Done():
+			break probes
 		}
 		p := p
 		path := s.firstPath(p)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			d, err := s.measure(path.leaf)
+			d, err := s.probe(s.ctx, path.leaf, s.probeTimeout)
+			<-s.sem
 			s.regressResult(p, path, rxMeasured{path: path, delay: d, err: err}, gen, proxies)
 		}()
 	}

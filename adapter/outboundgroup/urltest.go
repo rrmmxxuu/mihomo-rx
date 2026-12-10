@@ -56,7 +56,11 @@ func (u *URLTest) Set(name string) error {
 }
 
 func (u *URLTest) ForceSet(name string) {
-	u.selected = name
+	if u.rx != nil { // mihomo-rx: under the rx lock, a new selection generation
+		u.rx.setPin(u, name)
+	} else {
+		u.selected = name
+	}
 	u.fastSingle.Reset()
 }
 
@@ -187,7 +191,7 @@ func (u *URLTest) MarshalJSON() ([]byte, error) {
 		"all":            all,
 		"testUrl":        u.testUrl,
 		"expectedStatus": u.expectedStatus,
-		"fixed":          u.selected,
+		"fixed":          u.selectedName(), // mihomo-rx: under the rx lock
 		"hidden":         u.Hidden(),
 		"icon":           u.Icon(),
 		"emptyFallback":  u.EmptyFallback().Name(),

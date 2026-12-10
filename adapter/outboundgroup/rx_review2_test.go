@@ -364,3 +364,41 @@ func TestRXRelayPolicyAtDialTime(t *testing.T) {
 		assert.Zero(t, rxAvoidEntries(s), "a REJECT proves nothing")
 	})
 }
+
+// Review 2, item 8: an inner url-test's pin is written and read under one lock (the
+// panel's ForceSet against the outer group's commit, a recheck and the JSON), and a
+// pin change is a new selection generation. Run with -race.
+func TestRXURLTestPinSynchronised(t *testing.T) {
+	l1, l2 := rxLeaf("l1", rxRefused, 100), rxLeaf("l2", rxRefused, 200)
+	inner, _ := rxInner(t, "m1", l1, l2)
+	gen := inner.rx.selGen.Load()
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			if i%2 == 0 {
+				inner.ForceSet("l2")
+			} else {
+				inner.ForceSet("")
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			inner.rxCommitLeaf(l1)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			_, _ = inner.MarshalJSON()
+		}
+	}()
+	wg.Wait()
+	assert.Greater(t, inner.rx.selGen.Load(), gen, "a pin change is a new selection")
+	inner.ForceSet("l2")
+	assert.Same(t, l2, inner.rxFirstLeaf().(*rxNode2))
+	assert.False(t, inner.rxCommitLeaf(l1), "no commit under a pin")
+}

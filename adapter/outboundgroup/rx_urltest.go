@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	C "github.com/metacubex/mihomo/constant"
@@ -65,6 +66,10 @@ type rxURLTest struct {
 	cmu     sync.Mutex
 	cues    map[rxCueListener]struct{}
 	lastCue map[string]time.Time
+
+	// selGen (rx8) counts changes of the group's selection (its node, its pin): an outer
+	// fallback binds a regression streak and a verification to one selection.
+	selGen atomic.Uint64
 }
 
 // rxWaiter is a connection waiting for a member's first answer; provenBad tells it the
@@ -254,7 +259,38 @@ func (r *rxURLTest) sweepLocked(proxies []C.Proxy, now time.Time) {
 	}
 }
 
+// setPin is URLTest.ForceSet in rx mode: the pin is written under r.mu, which every
+// rx read of it holds (selectFast, rxPinActive's callers, selectedName), and a change
+// is a new selection.
+func (r *rxURLTest) setPin(u *URLTest, name string) {
+	r.mu.Lock()
+	if u.selected != name {
+		u.selected = name
+		r.selGen.Add(1)
+	}
+	r.mu.Unlock()
+}
+
+// selectedName is the pin, read under the rx lock in rx mode.
+func (u *URLTest) selectedName() string {
+	if u.rx == nil {
+		return u.selected
+	}
+	u.rx.mu.Lock()
+	defer u.rx.mu.Unlock()
+	return u.selected
+}
+
+// rxSelGen is the generation of the group's selection (0 without rx).
+func (u *URLTest) rxSelGen() uint64 {
+	if u.rx == nil {
+		return 0
+	}
+	return u.rx.selGen.Load()
+}
+
 // rxPinActive reports whether upstream pin semantics route traffic to a pinned member.
+// Callers hold r.mu.
 func rxPinActive(u *URLTest, proxies []C.Proxy) bool {
 	if sel := u.selected; sel != "" {
 		for _, p := range proxies {
@@ -283,6 +319,11 @@ func (r *rxURLTest) selectFast(u *URLTest, proxies []C.Proxy) C.Proxy {
 	r.sweepLocked(proxies, now)
 
 	prev := u.fastNode
+	defer func() { // under r.mu still
+		if u.fastNode != prev {
+			r.selGen.Add(1)
+		}
+	}()
 	r.pinned = nil
 	if sel := u.selected; sel != "" {
 		for _, p := range proxies {
@@ -418,7 +459,7 @@ func (u *URLTest) RecheckURLTest(ctx context.Context, trace *C.URLTestTrace, pro
 	if failed == nil {
 		return 0, false // the test failed before this group picked a member
 	}
-	if failed.Name() == u.selected {
+	if failed.Name() == u.selectedName() {
 		return 0, false // the failed member was the pinned one: upstream pin semantics
 	}
 	budget := r.timeout

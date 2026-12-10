@@ -132,7 +132,7 @@ type rxFb struct {
 	recoverInterval  time.Duration
 	recoverChecks    int
 	recoverHold      time.Duration
-	expected         utils.IntRanges[uint16] // probes: 204 unless the group says otherwise
+	expected         utils.IntRanges[uint16] // verification and regression probes: 204 (§12.6)
 	probeTimeout     time.Duration
 	now              func() time.Time
 	probe            func(ctx context.Context, p C.Proxy, timeout time.Duration) (uint16, error)
@@ -217,11 +217,9 @@ func newRXFb(f *Fallback, opt FallbackOption) *rxFb {
 		listening:        map[*URLTest]struct{}{},
 		waiting:          map[string]map[*rxAttempt]struct{}{},
 	}
-	if st := f.expectedStatus; st == "" || st == "*" {
-		s.expected, _ = utils.NewUnsignedRanges[uint16]("204")
-	} else {
-		s.expected, _ = utils.NewUnsignedRanges[uint16](st)
-	}
+	// §12.6: exactly 204, whatever the group's expected-status (which keeps applying to
+	// its regular tests)
+	s.expected, _ = utils.NewUnsignedRanges[uint16]("204")
 	// a probe slower than the verification threshold is bad anyway
 	s.probeTimeout = 2 * s.goodDelay
 	if tt := time.Duration(f.testTimeout) * time.Millisecond; tt > 0 && tt < s.probeTimeout {

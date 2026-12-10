@@ -66,16 +66,17 @@ func (u *URLTest) ForceSet(name string) {
 
 // DialContext implements C.ProxyAdapter
 func (u *URLTest) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Conn, err error) {
+	probe := u.rx != nil && C.RXProbeFrom(ctx) // mihomo-rx: a probe measures, it leaves no trace
 	proxy := u.fast(true)
 	proxy = u.rxPick(ctx, metadata, proxy)         // mihomo-rx: per-target avoidance, recheck trace
 	c, err = u.rxDialPrimary(ctx, metadata, proxy) // mihomo-rx: proxy.DialContext, with a budget under failover
 	if err == nil {
 		c.AppendToChains(u)
-	} else {
+	} else if !probe {
 		u.onDialFailed(proxy.Type(), err, u.healthCheck)
 	}
 
-	if N.NeedHandshake(c) {
+	if N.NeedHandshake(c) && !probe {
 		c = callback.NewFirstWriteCallBackConn(c, func(err error) {
 			if err == nil {
 				u.onDialSuccess()
@@ -95,7 +96,7 @@ func (u *URLTest) ListenPacketContext(ctx context.Context, metadata *C.Metadata)
 	pc, err := proxy.ListenPacketContext(ctx, metadata)
 	if err == nil {
 		pc.AppendToChains(u)
-	} else {
+	} else if u.rx == nil || !C.RXProbeFrom(ctx) { // mihomo-rx: not for a probe
 		u.onDialFailed(proxy.Type(), err, u.healthCheck)
 	}
 

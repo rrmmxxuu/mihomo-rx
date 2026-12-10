@@ -43,16 +43,19 @@ func (f *Fallback) DialContext(ctx context.Context, metadata *C.Metadata) (C.Con
 	if c, err, ok := f.rxDial(ctx, metadata); ok { // mihomo-rx: relay across members
 		return c, err
 	}
+	probe := f.rx.st != nil && C.RXProbeFrom(ctx) // mihomo-rx: a probe measures, it leaves no trace
 	proxy := f.findAliveProxy(true)
 	c, err := proxy.DialContext(ctx, metadata)
 	if err == nil {
 		c.AppendToChains(f)
-		f.rxCarried(proxy) // mihomo-rx
-	} else {
+		if !probe {
+			f.rxCarried(proxy) // mihomo-rx
+		}
+	} else if !probe {
 		f.onDialFailed(proxy.Type(), err, f.healthCheck)
 	}
 
-	if N.NeedHandshake(c) {
+	if N.NeedHandshake(c) && !probe {
 		c = callback.NewFirstWriteCallBackConn(c, func(err error) {
 			if err == nil {
 				f.onDialSuccess()
@@ -74,7 +77,9 @@ func (f *Fallback) ListenPacketContext(ctx context.Context, metadata *C.Metadata
 	pc, err := proxy.ListenPacketContext(ctx, metadata)
 	if err == nil {
 		pc.AppendToChains(f)
-		f.rxCarried(proxy) // mihomo-rx
+		if !C.RXProbeFrom(ctx) {
+			f.rxCarried(proxy) // mihomo-rx
+		}
 	}
 
 	return pc, err

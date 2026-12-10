@@ -17,6 +17,7 @@ import (
 	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/adapter/outbound"
 	C "github.com/metacubex/mihomo/constant"
+	P "github.com/metacubex/mihomo/constant/provider"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -568,4 +569,54 @@ func TestRXRelayLateRegistrationAdvances(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("a1 did not start")
 	}
+}
+
+func rxFailedTimes(gb *GroupBase) int {
+	gb.failedTestMux.Lock()
+	defer gb.failedTestMux.Unlock()
+	return gb.failedTimes
+}
+
+func rxTimeoutDial(context.Context, *C.Metadata) (net.Conn, error) {
+	return nil, errors.New("dial tcp: i/o timeout")
+}
+
+// Review 2, item 7 (§4.4, §12.6): a probe through the group is measurement only: it
+// does not make a member the last carrier or Good, and it does not feed the dial
+// failure/success counters. Verification and regression probes want 204 whatever the
+// group's expected-status.
+func TestRXProbeDialsLeaveNoTrace(t *testing.T) {
+	ok := rxServe(t, rxTLSServer(0))
+	t.Run("a working probe", func(t *testing.T) {
+		m1, m2 := rxLeaf("m1", rxTo(ok)), rxLeaf("m2", rxTo(ok)) // no samples: Unknown stays
+		e := newRXDeg(t, rxDegOpt, m1, m2)
+		c, err := e.f.DialContext(C.WithRXProbe(context.Background()), rxMeta(t))
+		require.NoError(t, err)
+		_ = c.Close()
+		e.s.mu.Lock()
+		carrier := e.s.lastCarrier
+		e.s.mu.Unlock()
+		assert.Empty(t, carrier, "a probe carries no traffic")
+		assert.Equal(t, rxUnknown, e.member(m1).state, "a dial is no test result")
+	})
+	t.Run("a failing probe through the fallback and its url-test", func(t *testing.T) {
+		l1, l2 := rxLeaf("l1", rxTimeoutDial, 100), rxLeaf("l2", rxTimeoutDial, 200)
+		inner, m1 := rxInner(t, "m1", l1, l2)
+		e := newRXDeg(t, rxDegOpt, m1, rxLeaf("m2", rxTimeoutDial, 100))
+		for i := 0; i < 3; i++ {
+			_, err := e.f.DialContext(C.WithRXProbe(context.Background()), rxMeta(t))
+			require.Error(t, err)
+		}
+		time.Sleep(50 * time.Millisecond) // onDialFailed counts on a goroutine
+		assert.Zero(t, rxFailedTimes(e.f.GroupBase), "the fallback's counter")
+		assert.Zero(t, rxFailedTimes(inner.GroupBase), "the url-test's counter")
+	})
+	t.Run("204 only", func(t *testing.T) {
+		f, err := NewFallback(GroupCommonOption{Name: "fb", URL: rxTestURL, ExpectedStatus: "200-299"},
+			rxDegOpt, rxNode("COMPATIBLE"), []P.ProxyProvider{&rxFakeProvider{proxies: []C.Proxy{rxNode("m1", 100)}, version: 1}})
+		require.NoError(t, err)
+		defer f.RXRetire()
+		assert.True(t, f.rx.st.expected.Check(204))
+		assert.False(t, f.rx.st.expected.Check(200), "a verification must see the path answer 204")
+	})
 }

@@ -185,6 +185,7 @@ type rxRelayConn struct {
 	unsent    []byte // client bytes accepted before the commit, not yet on the winner
 	flushing  bool   // unsent is being written
 	flushErr  error  // writing unsent failed: the client's byte stream is broken
+	flushLeft int    // bytes of unsent that the failed flush did not write
 	pending   []byte // the winner's first bytes, not read yet
 	failErr   error
 	late      *rxLate
@@ -976,8 +977,44 @@ func (c *rxRelayConn) waitLocked(read bool) error {
 	}
 }
 
-// Write implements net.Conn.
+// rxNoRetryError is a write error of a relayed connection: the plan is used and client
+// bytes may be on a route already, so the tunnel's generic retry must not dial again and
+// resend them (C.ErrRXNoRetry). It keeps the cause, and its timeout answer.
+type rxNoRetryError struct{ err error }
+
+func (e *rxNoRetryError) Error() string   { return e.err.Error() }
+func (e *rxNoRetryError) Unwrap() []error { return []error{C.ErrRXNoRetry, e.err} }
+func (e *rxNoRetryError) Timeout() bool {
+	var ne net.Error
+	return errors.As(e.err, &ne) && ne.Timeout()
+}
+func (e *rxNoRetryError) Temporary() bool { return false }
+
+func rxNoRetry(err error) error {
+	if err == nil || errors.Is(err, C.ErrRXNoRetry) {
+		return err
+	}
+	return &rxNoRetryError{err}
+}
+
+// rxWrittenOf is how much of b, the tail of the bytes a failed flush had to write,
+// reached the route.
+func rxWrittenOf(b []byte, left int) int {
+	n := len(b) - left
+	if n < 0 {
+		return 0
+	}
+	return n
+}
+
+// Write implements net.Conn. Its errors stop the tunnel's retry (rxNoRetry); the count
+// is what reached the route.
 func (c *rxRelayConn) Write(b []byte) (int, error) {
+	n, err := c.write(b)
+	return n, rxNoRetry(err)
+}
+
+func (c *rxRelayConn) write(b []byte) (int, error) {
 	c.mu.Lock()
 	for {
 		if c.closed {
@@ -1063,7 +1100,7 @@ func (c *rxRelayConn) firstWriteLocked(b []byte) (int, error) {
 				return c.writeWinner(b)
 			}
 			if err := c.flushUnsent(); err != nil {
-				return 0, err
+				return c.writtenOf(b), err
 			}
 			return len(b), nil
 		}
@@ -1090,7 +1127,7 @@ func (c *rxRelayConn) firstWriteLocked(b []byte) (int, error) {
 			// the bytes after the ClientHello are the winner's unsent bytes: written by
 			// the commit, or by this flush if it has not come to them yet
 			if err := c.flushUnsent(); err != nil {
-				return 0, err
+				return c.writtenOf(b), err
 			}
 			return len(b), nil
 		case rxRlFailed:
@@ -1316,14 +1353,22 @@ func (c *rxRelayConn) flushUnsentW() error {
 	data, conn := c.unsent, c.winner.conn
 	c.unsent, c.flushing = nil, true
 	c.mu.Unlock()
-	_, err := conn.Write(data)
+	n, err := conn.Write(data)
 	c.mu.Lock()
 	c.flushing = false
 	if err != nil {
-		c.flushErr = err
+		c.flushErr, c.flushLeft = err, len(data)-n
 	}
 	c.mu.Unlock()
 	return err
+}
+
+// writtenOf is how much of b, the last bytes of the unsent ones, reached the route
+// before the flush failed.
+func (c *rxRelayConn) writtenOf(b []byte) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return rxWrittenOf(b, c.flushLeft)
 }
 
 // writeErr is the error of a failed flush, if any.

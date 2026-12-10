@@ -744,6 +744,9 @@ func shouldStopRetry(err error) bool {
 	if errors.Is(err, C.ErrRXPlanExhausted) { // mihomo-rx: one relay plan per connection
 		return true
 	}
+	if errors.Is(err, C.ErrRXNoRetry) { // mihomo-rx: client bytes may be on a relay route
+		return true
+	}
 	return false
 }
 

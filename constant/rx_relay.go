@@ -13,6 +13,11 @@ import (
 // connection).
 var ErrRXPlanExhausted = errors.New("every route of the relay plan failed")
 
+// ErrRXNoRetry marks a write error of a relayed connection: its relay plan was used and
+// client bytes may already be on a route, so the tunnel must not dial again and resend
+// them. The original error is wrapped alongside.
+var ErrRXNoRetry = errors.New("relayed connection: no retry")
+
 type rxProbeKey struct{}
 
 // WithRXProbe marks ctx as a URL test (a health check, a recheck, an rx verification or

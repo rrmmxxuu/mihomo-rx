@@ -524,7 +524,7 @@ func (c *rxRelayConn) run(a *rxAttempt) {
 	if a.cand.inner != nil {
 		a.cand.inner.rx.addWaiter(a.cand.leaf, a)
 	}
-	c.s.addWaiting(a.cand.member.Name(), a)
+	degraded := !c.s.addWaiting(a.cand.member, a)
 	var budget time.Duration
 	if a.idx != 0 {
 		budget = c.s.budget(a.cand)
@@ -541,6 +541,9 @@ func (c *rxRelayConn) run(a *rxAttempt) {
 	}
 	a.registered = true
 	c.mu.Unlock()
+	if degraded { // degraded since the plan was made: the next attempt starts now
+		c.onProvenBad(a)
+	}
 
 	m := c.meta // each attempt dials with its own copy
 	conn, err := a.cand.leaf.DialContext(a.ctx, &m)

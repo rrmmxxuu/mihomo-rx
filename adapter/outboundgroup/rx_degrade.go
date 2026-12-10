@@ -39,15 +39,20 @@ import (
 
 // --- waiting registry -------------------------------------------------------------
 
-func (s *rxFb) addWaiting(name string, a *rxAttempt) {
+// addWaiting registers attempt a on member p. It reports false when p is degraded
+// already: a degrade advances the attempts registered when it happens, so one that
+// registers after it (its plan taken before) must advance by itself.
+func (s *rxFb) addWaiting(p C.Proxy, a *rxAttempt) bool {
 	s.mu.Lock()
-	set := s.waiting[name]
+	defer s.mu.Unlock()
+	set := s.waiting[p.Name()]
 	if set == nil {
 		set = map[*rxAttempt]struct{}{}
-		s.waiting[name] = set
+		s.waiting[p.Name()] = set
 	}
 	set[a] = struct{}{}
-	s.mu.Unlock()
+	m := s.peekLocked(p)
+	return !(s.degrade && m != nil && m.state == rxDegraded)
 }
 
 func (s *rxFb) removeWaiting(name string, a *rxAttempt) {

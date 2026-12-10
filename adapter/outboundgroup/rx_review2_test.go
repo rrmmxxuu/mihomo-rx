@@ -516,3 +516,56 @@ func TestRXDegradeControlIsIndependent(t *testing.T) {
 		assert.NotEqual(t, rxDegraded, e.member(m1).state, "the control measured is no longer m2's path")
 	})
 }
+
+// Review 2, item 6 (§4.1): while a member is eligible, the plan holds eligible members
+// only; the §3 fallback (the last carrier, then the rest) is for when none is.
+func TestRXPlanEligibleOnly(t *testing.T) {
+	m1, m2, m3 := rxLeaf("m1", rxRefused, 100), rxLeaf("m2", rxRefused, 100), rxLeaf("m3", rxRefused, 100)
+	e := newRXDeg(t, rxDegOpt, m1, m2, m3)
+	e.pr.set("m3", 80)
+	e.degradeNow(m2, "m2")
+	assert.Equal(t, []string{"m1", "m3"}, e.planMembers(), "degraded: nowhere in the plan")
+
+	g := e.pr.gate("m1")
+	e.s.cue(m1, "test cue", nil)
+	<-e.pr.entered
+	assert.Equal(t, []string{"m3"}, e.planMembers(), "suspect: nowhere in the plan")
+	close(g)
+	e.waitVerify()
+
+	e.s.memberProof(m1, rxMetaTarget, m3)
+	assert.Equal(t, []string{"m3"}, e.planMembers(), "avoided for the target: nowhere in its plan")
+
+	e.s.memberProof(m3, rxMetaTarget, m1)
+	e.s.carried(m3)
+	assert.Equal(t, []string{"m3", "m1", "m2"}, e.planMembers(), "none eligible: the last carrier first, then the rest")
+}
+
+// Review 2, item 6: an attempt that registers on a member right after it was degraded
+// (its plan taken before) moves the next attempt up as one already waiting would.
+func TestRXRelayLateRegistrationAdvances(t *testing.T) {
+	ok, hole := rxServe(t, rxTLSServer(0)), rxServe(t, rxBlackhole)
+	m1 := rxLeaf("m1", rxTo(hole), 100)
+	m2 := rxLeaf("m2", rxTo(ok), 100)
+	m2.starts = make(chan time.Time, 1)
+	e := newRXDeg(t, rxDegOpt, m1, m2)
+	e.s.timing = rxTiming{t0Min: time.Second, t0Max: 1500 * time.Millisecond, step: time.Second, deadline: 5 * time.Second}
+	cands, gen, planned := e.s.plan(rxMeta(t), rxMetaTarget, false)
+	require.True(t, planned)
+	require.Equal(t, "m1", cands[0].member.Name())
+	e.pr.set("m1", 0, "m2", 80)
+	e.cue(m1, nil)
+	require.Equal(t, rxDegraded, e.member(m1).state)
+
+	start := time.Now()
+	c, err := e.s.dialRelay(context.Background(), rxMeta(t), cands, rxMetaTarget, gen)
+	require.NoError(t, err)
+	defer c.Close()
+	go func() { _, _ = rxExchangeTLS(t, c, rxClientHello(false, 0), 0, 3*time.Second) }()
+	select {
+	case at := <-m2.starts:
+		assert.Less(t, at.Sub(start), 500*time.Millisecond, "a1 starts at once, not at T0 (1 s)")
+	case <-time.After(2 * time.Second):
+		t.Fatal("a1 did not start")
+	}
+}

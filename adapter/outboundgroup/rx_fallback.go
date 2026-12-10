@@ -550,7 +550,10 @@ func (s *rxFb) plan(metadata *C.Metadata, target string, udp bool) (cands []rxCa
 		s.mu.Unlock()
 		return nil, 0, false
 	}
-	order, _ := s.orderLocked(views, target, now)
+	order, usable := s.orderLocked(views, target, now)
+	if usable > 0 { // §4.1: eligible members only; §3's fallback when there is none
+		order = order[:usable]
+	}
 	gen = s.gen
 	s.mu.Unlock()
 

@@ -621,7 +621,7 @@ func TestRXRegressLaterMemberEligibleAgain(t *testing.T) {
 	logs := rxCaptureLogs(t)
 	e.pr.set("m3", 80)
 	e.degradeNow(m2, "m2")
-	assert.Equal(t, []string{"m1", "m3", "m2"}, e.planMembers(), "a degraded member is tried last")
+	assert.Equal(t, []string{"m1", "m3"}, e.planMembers(), "a degraded member is not in the plan while others are eligible (§4.1)")
 	e.s.carried(m1)
 	e.recoverNow(m2, 15*time.Second, "m2")
 	assert.Equal(t, []string{"m1", "m2", "m3"}, e.planMembers())

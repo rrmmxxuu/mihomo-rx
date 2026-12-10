@@ -530,7 +530,7 @@ func (s *rxFb) relays(ctx context.Context) bool {
 }
 
 // plan builds the attempts of one connection to target (rxTargetKey of metadata). ok is
-// false under a pin.
+// false under a pin and when the first member is a policy (rxIsPolicy).
 func (s *rxFb) plan(metadata *C.Metadata, target string, udp bool) (cands []rxCand, gen uint64, ok bool) {
 	proxies := s.f.GetProxies(true)
 	s.observe(proxies)
@@ -554,8 +554,19 @@ func (s *rxFb) plan(metadata *C.Metadata, target string, udp bool) (cands []rxCa
 		}
 		order = kept
 	}
+	// a policy (REJECT, PASS...) is where the group's answer ends: no route after it,
+	// and none at all when it comes first (then the connection goes as upstream's)
 	if len(order) > rxPlanMax {
 		order = order[:rxPlanMax]
+	}
+	for i, p := range order {
+		if rxIsPolicy(p) {
+			order = order[:i]
+			break
+		}
+	}
+	if len(order) == 0 {
+		return nil, gen, false
 	}
 	per := make([][]rxCand, len(order))
 	for i, m := range order {
@@ -603,6 +614,9 @@ func (s *rxFb) expand(m C.Proxy, metadata *C.Metadata, n int, udp bool) []rxCand
 			leaves := u.rxCandidates(metadata, n, udp)
 			out := make([]rxCand, 0, len(leaves))
 			for _, leaf := range leaves {
+				if rxIsPolicy(leaf) {
+					break // the url-test's answer ends there
+				}
 				out = append(out, rxCand{member: m, leaf: leaf, inner: u, url: u.testUrl})
 			}
 			if len(out) > 0 {
@@ -660,6 +674,19 @@ func rxHistoryFor(p C.Proxy, url string) []C.DelayHistory {
 		return h.DelayHistoryForTestUrl(url)
 	}
 	return rxHistory(p, url)
+}
+
+// rxIsPolicy reports whether p, or the node its current choice leads to, is a policy
+// rather than a path: reaching it is the answer (REJECT, REJECT-DROP, PASS, COMPATIBLE,
+// the DNS outbound), so the relay never dials it as a route nor passes it by.
+func rxIsPolicy(p C.Proxy) bool {
+	for _, q := range []C.Proxy{p, rxUnwrapLeaf(p)} {
+		switch q.Type() {
+		case C.Reject, C.RejectDrop, C.Pass, C.Compatible, C.Dns:
+			return true
+		}
+	}
+	return false
 }
 
 // --- dial entry points --------------------------------------------------------------

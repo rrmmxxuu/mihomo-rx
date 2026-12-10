@@ -134,8 +134,19 @@ func (s *rxFb) observe(proxies []C.Proxy) {
 	}
 	s.lastObserve = now
 	names := make(map[string]struct{}, len(proxies))
+	inner := make(map[*URLTest]struct{})
 	for _, p := range proxies {
 		names[p.Name()] = struct{}{}
+		if u, ok := p.Adapter().(*URLTest); ok {
+			inner[u] = struct{}{}
+		}
+	}
+	var gone []*URLTest // url-tests that left the group: no more notices from them
+	for u := range s.listening {
+		if _, ok := inner[u]; !ok {
+			delete(s.listening, u)
+			gone = append(gone, u)
+		}
 	}
 	for name, m := range s.members {
 		if _, ok := names[name]; !ok {
@@ -147,6 +158,9 @@ func (s *rxFb) observe(proxies []C.Proxy) {
 	s.pruneAvoidLocked(now, names)
 	degrade := s.degrade
 	s.mu.Unlock()
+	for _, u := range gone {
+		u.rxUnlisten(s)
+	}
 	if !degrade {
 		return
 	}

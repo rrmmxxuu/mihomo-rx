@@ -648,16 +648,25 @@ func (s *rxFb) expand(m C.Proxy, metadata *C.Metadata, n int, udp bool) (cands [
 	return []rxCand{{member: m, leaf: m, url: s.f.testUrl}}, false
 }
 
-// listenTo subscribes to group-wide notices of an inner rx url-test.
+// listenTo subscribes to group-wide notices of an inner rx url-test. A retired group
+// does not (the url-test would keep it alive); a retirement, or the url-test leaving
+// the group, between the entry and the subscription undoes it.
 func (s *rxFb) listenTo(u *URLTest) {
 	s.mu.Lock()
 	_, done := s.listening[u]
-	if !done && !s.retired {
-		s.listening[u] = struct{}{}
+	if done || s.retired {
+		s.mu.Unlock()
+		return
 	}
+	s.listening[u] = struct{}{}
 	s.mu.Unlock()
-	if !done {
-		u.rxListen(s)
+	u.rxListen(s)
+	s.mu.Lock()
+	_, still := s.listening[u]
+	undo := s.retired || !still
+	s.mu.Unlock()
+	if undo {
+		u.rxUnlisten(s)
 	}
 }
 

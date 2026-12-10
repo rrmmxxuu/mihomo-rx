@@ -620,3 +620,46 @@ func TestRXProbeDialsLeaveNoTrace(t *testing.T) {
 		assert.False(t, f.rx.st.expected.Check(200), "a verification must see the path answer 204")
 	})
 }
+
+func rxListening(u *URLTest, s *rxFb) bool {
+	u.rx.cmu.Lock()
+	defer u.rx.cmu.Unlock()
+	_, ok := u.rx.cues[s]
+	return ok
+}
+
+// Review 2, item 9: a retired fallback does not subscribe to an inner url-test again
+// (an old connection building a plan after the reload), and a subscription ends when
+// the url-test leaves the group.
+func TestRXRetiredFallbackDoesNotListen(t *testing.T) {
+	t.Run("after the reload", func(t *testing.T) {
+		inner, m1 := rxInner(t, "m1", rxLeaf("l1", rxRefused, 100), rxLeaf("l2", rxRefused, 200))
+		f, s := rxFbGroup(t, rxRelayOpt, m1, rxLeaf("m2", rxRefused, 100))
+		f.RXRetire()
+		s.plan(rxMeta(t), rxMetaTarget, false)
+		assert.False(t, rxListening(inner, s), "the inner group would keep the old fallback alive")
+	})
+	t.Run("concurrent with the reload", func(t *testing.T) {
+		for i := 0; i < 50; i++ {
+			inner, m1 := rxInner(t, "m1", rxLeaf("l1", rxRefused, 100), rxLeaf("l2", rxRefused, 200))
+			f, s := rxFbGroup(t, rxRelayOpt, m1, rxLeaf("m2", rxRefused, 100))
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() { defer wg.Done(); s.listenTo(inner) }()
+			go func() { defer wg.Done(); f.RXRetire() }()
+			wg.Wait()
+			require.False(t, rxListening(inner, s), "round %d", i)
+		}
+	})
+	t.Run("the url-test leaves the group", func(t *testing.T) {
+		inner, m1 := rxInner(t, "m1", rxLeaf("l1", rxRefused, 100), rxLeaf("l2", rxRefused, 200))
+		m2 := rxLeaf("m2", rxRefused, 100)
+		e := newRXDeg(t, rxDegOpt, m1, m2)
+		e.s.plan(rxMeta(t), rxMetaTarget, false)
+		require.True(t, rxListening(inner, e.s))
+		e.prov.set(m2)
+		e.clk.Add(time.Minute)
+		e.s.plan(rxMeta(t), rxMetaTarget, false)
+		assert.False(t, rxListening(inner, e.s))
+	})
+}

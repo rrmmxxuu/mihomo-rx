@@ -447,11 +447,14 @@ func (c *rxRelayConn) exhaustLocked(now time.Time) func() {
 			return c.commitLocked(a, rxCommitPolicy, now)
 		}
 	}
+	// what to log, taken before a commit keeps only its winner and, done, lets go of the
+	// winner's candidate
+	rec0, n := c.recLocked(c.attempts[0]), len(c.attempts)
 	if a0 := c.attempts[0]; len(a0.reply) > 0 && a0.conn != nil {
 		post := c.commitLocked(a0, rxCommitFallback, now)
 		return func() {
 			post()
-			c.logFailed(now, "its answer is passed on")
+			c.logFailed(rec0, n, now, "its answer is passed on")
 		}
 	}
 	first := c.attempts[0].err
@@ -481,18 +484,13 @@ func (c *rxRelayConn) exhaustLocked(now time.Time) func() {
 		for _, cl := range closes {
 			_ = cl.Close()
 		}
-		c.logFailed(now, "destination problem")
+		c.logFailed(rec0, n, now, "destination problem")
 	}
 }
 
-func (c *rxRelayConn) logFailed(now time.Time, what string) {
-	c.mu.Lock()
-	n := len(c.attempts)
-	var first rxRec
-	if n > 0 {
-		first = c.recLocked(c.attempts[0])
-	}
-	c.mu.Unlock()
+// logFailed logs a plan that ended without a valid reply; first and n (the attempts)
+// are taken when it ended.
+func (c *rxRelayConn) logFailed(first rxRec, n int, now time.Time, what string) {
 	if n == 0 || c.closedByCaller() {
 		return
 	}

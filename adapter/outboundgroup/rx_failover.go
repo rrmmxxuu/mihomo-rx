@@ -134,7 +134,7 @@ func (r *rxURLTest) charge(u *URLTest, p C.Proxy, target string) {
 	r.mu.Lock()
 	if now.Before(r.guardUntil) {
 		r.mu.Unlock()
-		log.Debugln("[rx] %s: %s not blamed: widespread problem", u.Name(), p.Name())
+		log.Debugln("[SmartLite] %s: %s not blamed: widespread problem", u.Name(), p.Name())
 		return
 	}
 	group := target == ""
@@ -158,7 +158,7 @@ func (r *rxURLTest) charge(u *URLTest, p C.Proxy, target string) {
 			r.unchargeLocked(now.Add(-rxCascadeWindow))
 			r.mu.Unlock()
 			u.fastSingle.Reset()
-			log.Infoln("[rx] %s: %d members failed within %ds: widespread problem, no penalty",
+			log.Infoln("[SmartLite] %s: %d members failed within %ds: widespread problem, no penalty",
 				u.Name(), n, int(rxCascadeWindow.Seconds()))
 			u.rxCue("cascade guard") // rx8: an outer fallback may verify the whole group
 			return
@@ -179,9 +179,9 @@ func (r *rxURLTest) charge(u *URLTest, p C.Proxy, target string) {
 	r.mu.Unlock()
 	switch {
 	case escalated:
-		log.Infoln("[rx] %s: %s failed for %d targets: avoiding it for the group", u.Name(), p.Name(), targets)
+		log.Infoln("[SmartLite] %s: %s failed for %d targets: avoiding it for the group", u.Name(), p.Name(), targets)
 	case !group:
-		log.Infoln("[rx] %s: %s failed for %s, avoiding it for that target", u.Name(), p.Name(), target)
+		log.Infoln("[SmartLite] %s: %s failed for %s, avoiding it for that target", u.Name(), p.Name(), target)
 	}
 	if group {
 		u.fastSingle.Reset()
@@ -199,7 +199,7 @@ func (r *rxURLTest) charge(u *URLTest, p C.Proxy, target string) {
 		c.provenBad()
 	}
 	if len(waiting) > 0 {
-		log.Infoln("[rx] %s: %s proven bad, %d waiting connection(s) retry now", u.Name(), p.Name(), len(waiting))
+		log.Infoln("[SmartLite] %s: %s proven bad, %d waiting connection(s) retry now", u.Name(), p.Name(), len(waiting))
 	}
 }
 
@@ -396,7 +396,7 @@ func (u *URLTest) rxAvoid(ctx context.Context, metadata *C.Metadata, proxy C.Pro
 	}
 	alt := r.pickAltStrict(u, proxy, target)
 	if alt != nil {
-		log.Debugln("[rx] %s: avoid %s for %s, using %s", u.Name(), proxy.Name(), target, alt.Name())
+		log.Debugln("[SmartLite] %s: avoid %s for %s, using %s", u.Name(), proxy.Name(), target, alt.Name())
 	}
 	return alt
 }
@@ -580,7 +580,7 @@ func (u *URLTest) rxFailoverDial(ctx context.Context, metadata *C.Metadata, prox
 	ac, aerr := alt.DialContext(ctx, metadata)
 	if aerr != nil {
 		if ctx.Err() == nil {
-			log.Infoln("[rx] %s: %s %s (%s), %s failed too: destination problem, no penalty",
+			log.Infoln("[SmartLite] %s: %s %s (%s), %s failed too: destination problem, no penalty",
 				u.Name(), proxy.Name(), reason, metadata.RemoteAddress(), alt.Name())
 		}
 		return c, err
@@ -628,7 +628,7 @@ func (u *URLTest) rxRaceDial(ctx context.Context, metadata *C.Metadata, proxy, a
 	}
 	failedToo := func(aerr error) {
 		if ctx.Err() == nil {
-			log.Infoln("[rx] %s: %s %s (%s), %s failed too (%v): destination problem, no penalty",
+			log.Infoln("[SmartLite] %s: %s %s (%s), %s failed too (%v): destination problem, no penalty",
 				u.Name(), proxy.Name(), reason, metadata.RemoteAddress(), alt.Name(), aerr)
 		}
 	}
@@ -637,7 +637,7 @@ func (u *URLTest) rxRaceDial(ctx context.Context, metadata *C.Metadata, proxy, a
 	case r := <-slow.result:
 		if r.err == nil { // the member connected first after all
 			abandonAlt()
-			log.Debugln("[rx] %s: %s %s (%s) but connected before %s, kept",
+			log.Debugln("[SmartLite] %s: %s %s (%s) but connected before %s, kept",
 				u.Name(), proxy.Name(), reason, metadata.RemoteAddress(), alt.Name())
 			r.conn.AppendToChains(u)
 			return newRXFailoverConn(ctx, u, proxy, metadata, r.conn, rxFoIdle, nil, ""), nil
@@ -692,13 +692,13 @@ func (u *URLTest) rxFailoverListen(ctx context.Context, metadata *C.Metadata, pr
 	apc, aerr := alt.ListenPacketContext(ctx, metadata)
 	if aerr != nil {
 		if ctx.Err() == nil {
-			log.Infoln("[rx] %s: %s %s (%s), %s failed too: destination problem, no penalty",
+			log.Infoln("[SmartLite] %s: %s %s (%s), %s failed too: destination problem, no penalty",
 				u.Name(), proxy.Name(), reason, metadata.RemoteAddress(), alt.Name())
 		}
 		return pc, err
 	}
 	apc.AppendToChains(u)
-	log.Infoln("[rx] %s: %s %s (%s), retried via %s: ok", u.Name(), proxy.Name(), reason, metadata.RemoteAddress(), alt.Name())
+	log.Infoln("[SmartLite] %s: %s %s (%s), retried via %s: ok", u.Name(), proxy.Name(), reason, metadata.RemoteAddress(), alt.Name())
 	u.rx.charge(u, proxy, "") // a listen does not reach the destination: blame for the group
 	return apc, nil
 }
@@ -973,9 +973,9 @@ func (c *rxFailoverConn) runSwitch(ctx context.Context, sw *rxSwitch, data []byt
 		reason := c.reason
 		c.mu.Unlock()
 		if alt == nil {
-			log.Debugln("[rx] %s: %s %s (%s), no other member to retry", c.u.Name(), c.primary.Name(), reason, c.dest())
+			log.Debugln("[SmartLite] %s: %s %s (%s), no other member to retry", c.u.Name(), c.primary.Name(), reason, c.dest())
 		} else {
-			log.Infoln("[rx] %s: %s %s (%s), %s failed too (%v): destination problem, no penalty",
+			log.Infoln("[SmartLite] %s: %s %s (%s), %s failed too (%v): destination problem, no penalty",
 				c.u.Name(), c.primary.Name(), reason, c.dest(), alt.Name(), err)
 		}
 		return
@@ -1028,10 +1028,10 @@ func (c *rxFailoverConn) raceRead(rc *rxRace) {
 		c.mu.Unlock()
 		_ = old.Close()
 		if inTime {
-			log.Infoln("[rx] %s: %s %s (%s), retried via %s: ok", c.u.Name(), c.primary.Name(), reason, c.dest(), rc.alt.Name())
+			log.Infoln("[SmartLite] %s: %s %s (%s), retried via %s: ok", c.u.Name(), c.primary.Name(), reason, c.dest(), rc.alt.Name())
 			c.u.rx.charge(c.u, c.primary, c.target)
 		} else {
-			log.Infoln("[rx] %s: %s %s (%s), %s answered late: slow destination, no penalty",
+			log.Infoln("[SmartLite] %s: %s %s (%s), %s answered late: slow destination, no penalty",
 				c.u.Name(), c.primary.Name(), reason, c.dest(), rc.alt.Name())
 		}
 		return
@@ -1044,7 +1044,7 @@ func (c *rxFailoverConn) raceRead(rc *rxRace) {
 	}
 	c.mu.Unlock()
 	_ = rc.conn.Close()
-	log.Infoln("[rx] %s: %s %s (%s), %s failed too (%v): destination problem, no penalty",
+	log.Infoln("[SmartLite] %s: %s %s (%s), %s failed too (%v): destination problem, no penalty",
 		c.u.Name(), c.primary.Name(), reason, c.dest(), rc.alt.Name(), err)
 }
 
@@ -1084,10 +1084,10 @@ func (c *rxFailoverConn) gotData(gen uint32) bool {
 		c.passLocked()
 		c.mu.Unlock()
 		if inTime {
-			log.Infoln("[rx] %s: %s %s (%s), retried via %s: ok", c.u.Name(), c.primary.Name(), reason, c.dest(), alt.Name())
+			log.Infoln("[SmartLite] %s: %s %s (%s), retried via %s: ok", c.u.Name(), c.primary.Name(), reason, c.dest(), alt.Name())
 			c.u.rx.charge(c.u, c.primary, c.target)
 		} else {
-			log.Infoln("[rx] %s: %s %s (%s), %s slow too (%dms): no penalty",
+			log.Infoln("[SmartLite] %s: %s %s (%s), %s slow too (%dms): no penalty",
 				c.u.Name(), c.primary.Name(), reason, c.dest(), alt.Name(), time.Since(c.altSince).Milliseconds())
 		}
 		return true
@@ -1098,7 +1098,7 @@ func (c *rxFailoverConn) gotData(gen uint32) bool {
 		_ = drop.Close()
 	}
 	if kept != "" {
-		log.Debugln("[rx] %s: %s %s (%s) but answered %s, kept", c.u.Name(), c.primary.Name(), reason, c.dest(), kept)
+		log.Debugln("[SmartLite] %s: %s %s (%s) but answered %s, kept", c.u.Name(), c.primary.Name(), reason, c.dest(), kept)
 	}
 	return true
 }
@@ -1187,7 +1187,7 @@ func (c *rxFailoverConn) failed(gen uint32, err error, read bool) (retry bool, _
 			reason := c.reason
 			c.passLocked()
 			c.mu.Unlock()
-			log.Debugln("[rx] %s: %s %s (%s), failed after the other member did: %v", c.u.Name(), c.primary.Name(), reason, c.dest(), err)
+			log.Debugln("[SmartLite] %s: %s %s (%s), failed after the other member did: %v", c.u.Name(), c.primary.Name(), reason, c.dest(), err)
 			return false, err
 		}
 		c.mu.Unlock()
@@ -1197,7 +1197,7 @@ func (c *rxFailoverConn) failed(gen uint32, err error, read bool) (retry bool, _
 			alt, reason := c.alt, c.reason
 			c.passLocked()
 			c.mu.Unlock()
-			log.Infoln("[rx] %s: %s %s (%s), %s failed too (%v): destination problem, no penalty",
+			log.Infoln("[SmartLite] %s: %s %s (%s), %s failed too (%v): destination problem, no penalty",
 				c.u.Name(), c.primary.Name(), reason, c.dest(), alt.Name(), err)
 			return false, err
 		}

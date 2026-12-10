@@ -120,14 +120,14 @@ Fallback 组（CDN、流媒体服务、下载服务、Telegram、Discord、Emby�
 
 - 已在 m 上、还没收到首包的等待连接立即推进到下一个尝试。
 - 计算 hold（退避）：基础 `recover-hold`（120 s）；回归后 10 分钟内再次降级 → 300 s；再一次 → 600 s（上限）。连续 30 分钟没有降级则退避清零。
-- 日志：`[rx] CDN: 甲骨文云节点 degraded (<线索>, verified: 2/2 failed, control 优化线路节点 132 ms)`。
+- 日志：`[SmartLite] CDN: 甲骨文云节点 degraded (<线索>, verified: 2/2 failed, control 优化线路节点 132 ms)`。
 
 ## 6. 回归（Degraded → Good）
 
 - 降级期间，对**排在当前所用成员之前**的 Degraded 成员，每 `recover-interval`（15 s）做一轮回归测速：测 m **接下来真实流量会用的那个叶子**（向内层查询它此刻的选择）；冷连接，带探测标记，严格校验状态码。
 - 回归条件（偏稳，用户要求）：距降级 ≥ hold，且**连续 `recover-checks`（5）个独立轮次**（相隔 15 s，约 75 s）都成功、延迟 ≤ `good-delay`，且这期间没有新的验证线索（§5.2）。任何一轮失败或超时 → 计数清零。持续坏只清零计数，不刷新降级起点。
 - 典型结果：真实恢复后约 2–2.5 分钟回到免费节点；同一次事故里间歇性好坏最多切回一次，再坏就退避到 5–10 分钟。
-- 回归后新连接回到 m；已在后面成员上的连接不动。日志：`[rx] CDN: 甲骨文云节点 recovered (3 rounds, 210/180/240 ms), back from 优化线路节点`。
+- 回归后新连接回到 m；已在后面成员上的连接不动。日志：`[SmartLite] CDN: 甲骨文云节点 recovered (3 rounds, 210/180/240 ms), back from 优化线路节点`。
 - 全部成员都 Degraded 时，也对当前成员与前位候选继续回归测速，避免卡死。
 - 目标级避让（§4.3）同样可以由该目标的探测提前解除。
 
@@ -179,7 +179,7 @@ Fallback 组（CDN、流媒体服务、下载服务、Telegram、Discord、Emby�
 - 内核版本串：`v<上游正式版>.<两位序号>-smartlite`，例如 `v1.19.34.08-smartlite`；同一上游版本内序号递增，上游升级后从 `.01` 重新开始。
 - Release tag 与版本串相同（`v1.19.34.08-smartlite`）；资产名 `mihomo-linux-amd64-v3-<tag>.gz` 等格式不变。
 - 需要同步修改：CI（rx-ci 分支 sync.yml 的 tag 规则）、路由器 `/usr/bin/update-mihomo-core` 的资产匹配、clash-for-linux 的 `MIHOMO_VERSION`、Mac/thinkpad 的下载说明。旧的 `rx-v*` release 保留作回滚。
-- 不改：配置键（`failover` 等）、日志前缀 `[rx]`（路由器 rx-logsave 依赖它）、分支名。
+- 不改：配置键（`failover` 等）、日志前缀 `[rx]`（路由器 rx-logsave 依赖它；2026-12-10 用户决定改为 `[SmartLite]`，rx-logsave 将同时匹配两者）、分支名。
 
 ## 附录：v1 → v2（Codex 评审采纳项）
 

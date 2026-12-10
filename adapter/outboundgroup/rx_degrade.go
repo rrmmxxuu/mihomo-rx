@@ -232,7 +232,7 @@ func (s *rxFb) memberProof(m C.Proxy, target string, rescuer C.Proxy) {
 	}
 	degrade := s.degrade
 	s.mu.Unlock()
-	log.Infoln("[rx] %s: %s failed for %s, avoiding it for that target", s.f.Name(), m.Name(), target)
+	log.Infoln("[SmartLite] %s: %s failed for %s, avoiding it for that target", s.f.Name(), m.Name(), target)
 	if degrade && (domains >= rxEscalateTargets || domains+ips >= rxEscalateIPTargets) {
 		s.cue(m, fmt.Sprintf("failed for %d targets", domains+ips), rescuer)
 	}
@@ -263,7 +263,7 @@ func (s *rxFb) cue(m C.Proxy, why string, rescuer C.Proxy) {
 	ms := s.memberLocked(m)
 	if ms.state == rxDegraded {
 		if ms.regPasses > 0 {
-			log.Debugln("[rx] %s: %s %s: regression count reset", s.f.Name(), m.Name(), why)
+			log.Debugln("[SmartLite] %s: %s %s: regression count reset", s.f.Name(), m.Name(), why)
 		}
 		ms.regPasses, ms.regDelays = 0, nil
 		s.mu.Unlock()
@@ -278,7 +278,7 @@ func (s *rxFb) cue(m C.Proxy, why string, rescuer C.Proxy) {
 	id, gen := ms.verifyID, s.gen
 	s.wg.Add(1)
 	s.mu.Unlock()
-	log.Debugln("[rx] %s: %s %s: verifying", s.f.Name(), m.Name(), why)
+	log.Debugln("[SmartLite] %s: %s %s: verifying", s.f.Name(), m.Name(), why)
 	go s.verify(m, id, gen, why, rescuer)
 }
 
@@ -421,12 +421,12 @@ func (s *rxFb) verify(m C.Proxy, id, gen uint64, why string, rescuer C.Proxy) {
 		s.mu.Unlock()
 		switch {
 		case !decidable:
-			log.Debugln("[rx] %s: %s %s, verification undecidable", s.f.Name(), m.Name(), why)
+			log.Debugln("[SmartLite] %s: %s %s, verification undecidable", s.f.Name(), m.Name(), why)
 		case confirmed && control == nil:
-			log.Infoln("[rx] %s: %s %s, verified %d/%d failed but no later member passed: widespread problem, no penalty",
+			log.Infoln("[SmartLite] %s: %s %s, verified %d/%d failed but no later member passed: widespread problem, no penalty",
 				s.f.Name(), m.Name(), why, bad, len(paths))
 		default:
-			log.Debugln("[rx] %s: %s %s, not confirmed (%d/%d failed)", s.f.Name(), m.Name(), why, bad, len(paths))
+			log.Debugln("[SmartLite] %s: %s %s, not confirmed (%d/%d failed)", s.f.Name(), m.Name(), why, bad, len(paths))
 		}
 		return
 	}
@@ -446,7 +446,7 @@ func (s *rxFb) verify(m C.Proxy, id, gen uint64, why string, rescuer C.Proxy) {
 	for i, r := range results {
 		parts[i] = r.String()
 	}
-	log.Infoln("[rx] %s: %s degraded (%s, verified: %d/%d failed [%s], control %s %s), back in %ds at the earliest",
+	log.Infoln("[SmartLite] %s: %s degraded (%s, verified: %d/%d failed [%s], control %s %s), back in %ds at the earliest",
 		s.f.Name(), m.Name(), why, bad, len(paths), strings.Join(parts, ", "), control.Name(), controlRes, int(hold.Seconds()))
 	if startSched {
 		go s.schedule()
@@ -663,7 +663,7 @@ func (s *rxFb) regressResult(p C.Proxy, path rxPath, r rxMeasured, gen uint64, p
 	if from != "" && from != p.Name() && rxBefore(proxies, p.Name(), from) {
 		tail = ", back from " + from
 	}
-	log.Infoln("[rx] %s: %s recovered (%d rounds, %s ms on %s)%s",
+	log.Infoln("[SmartLite] %s: %s recovered (%d rounds, %s ms on %s)%s",
 		s.f.Name(), p.Name(), rounds, strings.Join(parts, "/"), path.leaf.Name(), tail)
 }
 

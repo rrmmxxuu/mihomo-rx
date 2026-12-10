@@ -403,9 +403,9 @@ func (f *Fallback) findAliveProxy(touch bool) C.Proxy {
 	name := p.Name()
 	if old, _ := f.rx.last.Swap(name).(string); old != name {
 		if old == "" {
-			log.Infoln("[rx] %s: using %s", f.Name(), name)
+			log.Infoln("[SmartLite] %s: using %s", f.Name(), name)
 		} else {
-			log.Infoln("[rx] %s: %s -> %s (%s)", f.Name(), old, name, rxFallbackReason(f, old, name))
+			log.Infoln("[SmartLite] %s: %s -> %s (%s)", f.Name(), old, name, rxFallbackReason(f, old, name))
 		}
 	}
 	return p
@@ -714,7 +714,7 @@ func (f *Fallback) rxListen(ctx context.Context, metadata *C.Metadata) (C.Packet
 		}
 		pc.AppendToChains(f)
 		if i > 0 {
-			log.Infoln("[rx] %s: %s udp dial failed (%v) (%s), retried via %s: ok",
+			log.Infoln("[SmartLite] %s: %s udp dial failed (%v) (%s), retried via %s: ok",
 				f.Name(), cands[0], firstErr, metadata.RemoteAddress(), c)
 		}
 		s.carried(c.member)
@@ -724,7 +724,7 @@ func (f *Fallback) rxListen(ctx context.Context, metadata *C.Metadata) (C.Packet
 	if err := ctx.Err(); err != nil {
 		return nil, err, true
 	}
-	log.Infoln("[rx] %s: udp %s: all %d attempts failed (%v): destination problem, no penalty",
+	log.Infoln("[SmartLite] %s: udp %s: all %d attempts failed (%v): destination problem, no penalty",
 		f.Name(), metadata.RemoteAddress(), len(cands), firstErr)
 	return nil, fmt.Errorf("%w: %w", C.ErrRXPlanExhausted, firstErr), true
 }

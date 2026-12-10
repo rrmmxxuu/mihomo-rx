@@ -375,10 +375,10 @@ func (r *rxURLTest) logSwitch(u *URLTest, prev, next C.Proxy, reason string) {
 		return
 	}
 	if prev == nil {
-		log.Infoln("[rx] %s: using %s (score %s)", u.Name(), next.Name(), r.scoreText(next, u.testUrl))
+		log.Infoln("[SmartLite] %s: using %s (score %s)", u.Name(), next.Name(), r.scoreText(next, u.testUrl))
 		return
 	}
-	log.Infoln("[rx] %s: %s -> %s (%s) score %s -> %s", u.Name(), prev.Name(), next.Name(), reason,
+	log.Infoln("[SmartLite] %s: %s -> %s (%s) score %s -> %s", u.Name(), prev.Name(), next.Name(), reason,
 		r.scoreText(prev, u.testUrl), r.scoreText(next, u.testUrl))
 }
 
@@ -443,7 +443,7 @@ func (u *URLTest) RecheckURLTest(ctx context.Context, trace *C.URLTestTrace, pro
 	defer u.fastSingle.Reset()
 
 	if next == nil {
-		log.Infoln("[rx] %s: test through %s failed, no other node to recheck", u.Name(), failed.Name())
+		log.Infoln("[SmartLite] %s: test through %s failed, no other node to recheck", u.Name(), failed.Name())
 		return 0, false
 	}
 
@@ -456,7 +456,7 @@ func (u *URLTest) RecheckURLTest(ctx context.Context, trace *C.URLTestTrace, pro
 			r.suspect[next] = time.Now()
 			r.mu.Unlock()
 		}
-		log.Infoln("[rx] %s: test through %s failed, recheck through %s failed too", u.Name(), failed.Name(), next.Name())
+		log.Infoln("[SmartLite] %s: test through %s failed, recheck through %s failed too", u.Name(), failed.Name(), next.Name())
 		if !errors.Is(rctx.Err(), context.Canceled) {
 			u.rxCue("recheck failed twice") // rx8: once per round, see rxCue
 		}
@@ -473,9 +473,9 @@ func (u *URLTest) RecheckURLTest(ctx context.Context, trace *C.URLTestTrace, pro
 	}
 	r.mu.Unlock()
 	if !usable {
-		log.Infoln("[rx] %s: recheck through %s passed but it is no longer usable", u.Name(), next.Name())
+		log.Infoln("[SmartLite] %s: recheck through %s passed but it is no longer usable", u.Name(), next.Name())
 		return 0, false
 	}
-	log.Infoln("[rx] %s: test through %s failed, recheck through %s ok (%d ms)", u.Name(), failed.Name(), next.Name(), delay)
+	log.Infoln("[SmartLite] %s: test through %s failed, recheck through %s ok (%d ms)", u.Name(), failed.Name(), next.Name(), delay)
 	return delay, true
 }

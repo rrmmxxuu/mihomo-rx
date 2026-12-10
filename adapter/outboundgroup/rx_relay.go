@@ -477,7 +477,7 @@ func (c *rxRelayConn) logFailed(now time.Time, what string) {
 	if n == 0 || c.closedByCaller() {
 		return
 	}
-	log.Infoln("[rx] %s: %s %s (%s), %d attempt(s) failed too: %s, no penalty",
+	log.Infoln("[SmartLite] %s: %s %s (%s), %d attempt(s) failed too: %s, no penalty",
 		c.s.f.Name(), first.cand, rxDescribe(first, now), c.meta.RemoteAddress(), n-1, what)
 }
 
@@ -829,7 +829,7 @@ func (c *rxRelayConn) settle(recs []rxRec, w rxRec, commitAt, tw time.Time) {
 		if len(proven) == 0 {
 			note = ", no penalty"
 		}
-		log.Infoln("[rx] %s: %s %s (%s), retried via %s: ok%s",
+		log.Infoln("[SmartLite] %s: %s %s (%s), retried via %s: ok%s",
 			s.f.Name(), first.cand, rxDescribe(first, commitAt), c.meta.RemoteAddress(), w.cand, note)
 	}
 	if len(proven) == 0 || c.target == "" || !s.genIs(c.gen) {

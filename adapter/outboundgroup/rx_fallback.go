@@ -84,6 +84,15 @@ func (s rxMemberState) String() string {
 	}
 }
 
+// rxRegKey is the path of a regression streak: the node object, the selection of the
+// member's url-test that leads to it, and the group's generation. Any change restarts
+// the streak.
+type rxRegKey struct {
+	leaf C.Proxy
+	sel  uint64
+	gen  uint64
+}
+
 type rxProof struct {
 	target string
 	at     time.Time
@@ -104,7 +113,7 @@ type rxMember struct {
 	level       int // backoff level of the hold
 	hold        time.Duration
 
-	regPath   string // the node the passing rounds were measured on
+	reg       rxRegKey // the path the passing rounds were measured on
 	regPasses int
 	regDelays []uint16
 

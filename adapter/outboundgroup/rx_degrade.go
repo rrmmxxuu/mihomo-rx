@@ -284,10 +284,11 @@ func (s *rxFb) cue(m C.Proxy, why string, rescuer C.Proxy) {
 
 // --- probes -------------------------------------------------------------------------
 
-// rxPath is a node to measure for a member.
+// rxPath is a node to measure for a member, as the member's selection stood.
 type rxPath struct {
 	leaf  C.Proxy
 	inner *URLTest // the url-test member it belongs to, nil when member == leaf or unwrapped
+	sel   uint64   // inner's selection generation when the path was taken
 }
 
 // paths returns up to n paths of member m: an rx url-test's choice and other node, else
@@ -295,9 +296,10 @@ type rxPath struct {
 func (s *rxFb) paths(m C.Proxy, n int) []rxPath {
 	if u, ok := m.Adapter().(*URLTest); ok && u.rxExpandable() {
 		leaves := u.rxCandidates(nil, n, false)
+		sel := u.rxSelGen()
 		out := make([]rxPath, 0, len(leaves))
 		for _, l := range leaves {
-			out = append(out, rxPath{leaf: l, inner: u})
+			out = append(out, rxPath{leaf: l, inner: u, sel: sel})
 		}
 		return out
 	}
@@ -307,19 +309,25 @@ func (s *rxFb) paths(m C.Proxy, n int) []rxPath {
 // firstPath is the node member m's next connection would use.
 func (s *rxFb) firstPath(m C.Proxy) rxPath {
 	if u, ok := m.Adapter().(*URLTest); ok && u.rxExpandable() {
-		return rxPath{leaf: u.rxFirstLeaf(), inner: u}
+		leaf := u.rxFirstLeaf()
+		return rxPath{leaf: leaf, inner: u, sel: u.rxSelGen()}
 	}
 	return rxPath{leaf: rxUnwrapLeaf(m)}
 }
 
-// stillOn reports whether a path is still the one m uses: a probe result for a path
-// that changed meanwhile is undecidable.
+// stillOn reports whether a path is still the one m uses (the same node object, and
+// for a url-test the same selection): a probe result for a path that changed meanwhile
+// is undecidable.
 func (s *rxFb) stillOn(m C.Proxy, p rxPath, first bool) bool {
 	if p.inner != nil {
 		if first {
-			return p.inner.rxFirstLeaf() == p.leaf
+			if p.inner.rxFirstLeaf() != p.leaf {
+				return false
+			}
+		} else if !rxIsMember(p.leaf, p.inner.GetProxies(false)) {
+			return false
 		}
-		return rxIsMember(p.leaf, p.inner.GetProxies(false))
+		return p.inner.rxSelGen() == p.sel
 	}
 	return rxUnwrapLeaf(m) == p.leaf
 }
@@ -505,7 +513,7 @@ func (s *rxFb) degradeLocked(ms *rxMember, now time.Time) {
 	ms.hold = s.recoverHold * []time.Duration{2, 5, 10}[ms.level] / 2
 	ms.state = rxDegraded
 	ms.degradedAt = now
-	ms.regPath, ms.regPasses, ms.regDelays = "", 0, nil
+	ms.reg, ms.regPasses, ms.regDelays = rxRegKey{}, 0, nil
 }
 
 // --- regression -----------------------------------------------------------------------
@@ -618,9 +626,10 @@ probes:
 }
 
 func (s *rxFb) regressResult(p C.Proxy, path rxPath, r rxMeasured, gen uint64, proxies []C.Proxy) {
-	if s.ctx.Err() != nil || !s.stillOn(p, path, true) {
-		return // undecidable: stopped, or the member's choice changed meanwhile
+	if s.ctx.Err() != nil {
+		return // stopped
 	}
+	moved := !s.stillOn(p, path, true)
 	now := s.now()
 	s.mu.Lock()
 	ms := s.peekLocked(p)
@@ -628,8 +637,14 @@ func (s *rxFb) regressResult(p C.Proxy, path rxPath, r rxMeasured, gen uint64, p
 		s.mu.Unlock()
 		return
 	}
-	if ms.regPath != path.leaf.Name() {
-		ms.regPath, ms.regPasses, ms.regDelays = path.leaf.Name(), 0, nil
+	key := rxRegKey{leaf: path.leaf, sel: path.sel, gen: gen}
+	if moved || ms.reg != key { // the member's path changed: a streak is of one path
+		ms.reg, ms.regPasses, ms.regDelays = rxRegKey{}, 0, nil
+		if moved {
+			s.mu.Unlock()
+			return // undecidable: the member's choice changed while it was measured
+		}
+		ms.reg = key
 	}
 	if !r.within(s.goodDelay) {
 		ms.regPasses, ms.regDelays = 0, nil
@@ -645,16 +660,36 @@ func (s *rxFb) regressResult(p C.Proxy, path rxPath, r rxMeasured, gen uint64, p
 		s.mu.Unlock()
 		return
 	}
+	rounds, delays := ms.regPasses, append([]uint16(nil), ms.regDelays...)
+	s.mu.Unlock()
+
+	// the member returns only on the measured path: its url-test takes the node as its
+	// choice first (it refuses under a pin, or when the node left it)
+	taken := s.stillOn(p, path, true)
+	if taken && path.inner != nil {
+		taken = path.inner.rxCommitLeaf(path.leaf) && path.inner.rxFirstLeaf() == path.leaf
+	}
+
+	now = s.now()
+	s.mu.Lock()
+	if s.peekLocked(p) != ms || ms.state != rxDegraded || s.gen != gen || s.retired ||
+		ms.reg != key || ms.regPasses != rounds {
+		s.mu.Unlock()
+		return // a cue or another round came in between
+	}
+	if !taken {
+		ms.reg, ms.regPasses, ms.regDelays = rxRegKey{}, 0, nil
+		s.mu.Unlock()
+		log.Debugln("[SmartLite] %s: %s passed %d rounds on %s, but its group does not take that node: count reset",
+			s.f.Name(), p.Name(), rounds, path.leaf.Name())
+		return
+	}
 	ms.state = rxGood
 	ms.recoveredAt = now
-	rounds, delays := ms.regPasses, append([]uint16(nil), ms.regDelays...)
-	ms.regPath, ms.regPasses, ms.regDelays = "", 0, nil
+	ms.reg, ms.regPasses, ms.regDelays = rxRegKey{}, 0, nil
 	from := s.lastCarrier
 	s.mu.Unlock()
 
-	if path.inner != nil {
-		path.inner.rxCommitLeaf(path.leaf)
-	}
 	parts := make([]string, len(delays))
 	for i, d := range delays {
 		parts[i] = fmt.Sprint(d)

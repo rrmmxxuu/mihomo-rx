@@ -402,3 +402,72 @@ func TestRXURLTestPinSynchronised(t *testing.T) {
 	assert.Same(t, l2, inner.rxFirstLeaf().(*rxNode2))
 	assert.False(t, inner.rxCommitLeaf(l1), "no commit under a pin")
 }
+
+// Review 2, item 4: a regression streak belongs to one path: the member, the node
+// object and the selection that leads to it. A change restarts it, and the member
+// returns only once its url-test took the measured node as its choice.
+func TestRXRegressStreakBoundToPath(t *testing.T) {
+	setup := func(t *testing.T) (*rxDegEnv, *URLTest, C.Proxy, *rxNode2, *rxNode2) {
+		l1, l2 := rxLeaf("l1", rxRefused, 100), rxLeaf("l2", rxRefused, 200)
+		inner, m1 := rxInner(t, "m1", l1, l2)
+		m2 := rxLeaf("m2", rxRefused, 100)
+		e := newRXDeg(t, rxDegOpt, m1, m2)
+		e.pr.set("m2", 80)
+		e.degradeNow(m1, "l1", "l2")
+		e.pr.set("l1", 300, "l2", 300)
+		e.clk.Add(10 * time.Minute) // the hold is over: only the streak counts
+		for i := 0; i < 4; i++ {
+			e.round(15 * time.Second)
+		}
+		require.Equal(t, 4, e.member(m1).regPasses)
+		return e, inner, m1, l1, l2
+	}
+	t.Run("another node under the same name", func(t *testing.T) {
+		e, inner, m1, _, l2 := setup(t)
+		inner.providers[0].(*rxFakeProvider).set(rxLeaf("l1", rxRefused, 100), l2)
+		inner.fastSingle.Reset()
+		e.round(15 * time.Second)
+		st := e.member(m1)
+		assert.Equal(t, rxDegraded, st.state, "one round on the new node is not five")
+		assert.Equal(t, 1, st.regPasses)
+	})
+	t.Run("a change while measuring restarts the count", func(t *testing.T) {
+		e, inner, m1, _, l2 := setup(t)
+		e.pr.reset()
+		g := e.pr.gate("l1")
+		res := make(chan bool, 1)
+		go func() { res <- e.round(15 * time.Second) }()
+		<-e.pr.entered
+		require.True(t, inner.rxCommitLeaf(l2))
+		close(g)
+		<-res
+		e.pr.ungate("l1")
+		assert.Equal(t, 0, e.member(m1).regPasses, "no resuming an old streak later")
+		e.round(15 * time.Second)
+		assert.Equal(t, rxDegraded, e.member(m1).state)
+		assert.Equal(t, 1, e.member(m1).regPasses)
+	})
+	t.Run("the url-test does not take the node: no return", func(t *testing.T) {
+		e, inner, m1, _, _ := setup(t)
+		e.pr.reset()
+		g := e.pr.gate("l1")
+		res := make(chan bool, 1)
+		go func() { res <- e.round(15 * time.Second) }()
+		<-e.pr.entered
+		inner.ForceSet("l1") // a pin: the url-test refuses commits
+		close(g)
+		<-res
+		e.pr.ungate("l1")
+		assert.Equal(t, rxDegraded, e.member(m1).state)
+	})
+	t.Run("a pin of the outer group in between restarts the count", func(t *testing.T) {
+		e, _, m1, _, _ := setup(t)
+		require.NoError(t, e.f.Set("m2"))
+		e.round(15 * time.Second)
+		e.f.ForceSet("")
+		e.round(15 * time.Second)
+		st := e.member(m1)
+		assert.Equal(t, rxDegraded, st.state)
+		assert.Equal(t, 1, st.regPasses)
+	})
+}

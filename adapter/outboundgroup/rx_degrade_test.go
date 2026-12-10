@@ -568,7 +568,8 @@ func TestRXRegressBackoff(t *testing.T) {
 }
 
 // §12.9: a change of the member's first-choice node restarts the count; a result for a
-// node that changed while it was measured is undecidable; a new cue resets the count.
+// node that changed while it was measured is undecidable and ends the streak (review 2:
+// no resuming it on a later return to that node); a new cue resets the count.
 func TestRXRegressLeafChangeAndCue(t *testing.T) {
 	l1, l2 := rxLeaf("l1", rxRefused, 100), rxLeaf("l2", rxRefused, 200)
 	inner, m1 := rxInner(t, "m1", l1, l2)
@@ -583,7 +584,7 @@ func TestRXRegressLeafChangeAndCue(t *testing.T) {
 	}
 	st := e.member(m1)
 	assert.Equal(t, 3, st.regPasses)
-	assert.Equal(t, "l1", st.regPath)
+	assert.Same(t, l1, st.reg.leaf.(*rxNode2))
 
 	// the node changes while it is measured: that round counts for nothing
 	e.pr.reset()
@@ -595,13 +596,13 @@ func TestRXRegressLeafChangeAndCue(t *testing.T) {
 	close(g)
 	<-res
 	e.pr.ungate("l1")
-	assert.Equal(t, 3, e.member(m1).regPasses)
-	assert.Equal(t, "l1", e.member(m1).regPath)
+	assert.Equal(t, 0, e.member(m1).regPasses)
+	assert.Nil(t, e.member(m1).reg.leaf)
 
 	// the next round is on l2: the count restarts
 	e.round(15 * time.Second)
 	st = e.member(m1)
-	assert.Equal(t, "l2", st.regPath)
+	assert.Same(t, l2, st.reg.leaf.(*rxNode2))
 	assert.Equal(t, 1, st.regPasses)
 
 	// a new cue on a degraded member resets the count (no verification)

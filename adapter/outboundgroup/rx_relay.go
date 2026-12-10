@@ -90,6 +90,7 @@ func (s rxAtState) live() bool { return s <= rxAtReading }
 
 type rxAttempt struct {
 	c      *rxRelayConn
+	s      *rxFb // the group, until the connection releases it
 	idx    int
 	cand   rxCand
 	ctx    context.Context
@@ -118,7 +119,9 @@ func (a *rxAttempt) unregister() {
 	if a.cand.inner != nil {
 		a.cand.inner.rx.removeWaiter(a.cand.leaf, a)
 	}
-	a.c.s.removeWaiting(a.cand.member.Name(), a)
+	if a.s != nil {
+		a.s.removeWaiting(a.cand.member.Name(), a)
+	}
 }
 
 type rxCommitMode uint8
@@ -163,7 +166,9 @@ type rxLate struct {
 }
 
 type rxRelayConn struct {
-	s        *rxFb
+	s        *rxFb  // the group: dropped once the blame is done (holds)
+	name     string // the group's, for logs
+	step     time.Duration
 	meta     C.Metadata
 	target   string
 	gen      uint64
@@ -195,6 +200,7 @@ type rxRelayConn struct {
 	late      *rxLate
 	wit       *rxWitnesses
 	reported  []*URLTest // url-tests told about a failed dial of this connection
+	holds     int        // after the commit: work that still needs the group (post, late, witnesses)
 	closed    bool
 	readDL    time.Time
 	writeDL   time.Time
@@ -210,6 +216,8 @@ func (s *rxFb) dialRelay(ctx context.Context, metadata *C.Metadata, plan []rxCan
 	now := time.Now()
 	c := &rxRelayConn{
 		s:       s,
+		name:    s.f.Name(),
+		step:    s.timing.step,
 		meta:    *metadata,
 		target:  target,
 		gen:     gen,
@@ -283,7 +291,7 @@ func (c *rxRelayConn) slot(i int) time.Duration {
 	if i == 0 {
 		return 0
 	}
-	return c.t0 + time.Duration(i-1)*c.s.timing.step
+	return c.t0 + time.Duration(i-1)*c.step
 }
 
 func (c *rxRelayConn) racingLocked() bool {
@@ -297,7 +305,7 @@ func (c *rxRelayConn) startLocked(now time.Time) bool {
 	if idx >= len(c.plan) || c.closed {
 		return false
 	}
-	a := &rxAttempt{c: c, idx: idx, cand: c.plan[idx], start: now, state: rxAtDialing}
+	a := &rxAttempt{c: c, s: c.s, idx: idx, cand: c.plan[idx], start: now, state: rxAtDialing}
 	if idx == 0 {
 		a.budget = c.t0
 	}
@@ -402,9 +410,9 @@ func (c *rxRelayConn) endedLocked(a *rxAttempt, now time.Time) func() {
 	}
 	var dialFailed func()
 	if a.state == rxAtFailed && !a.connected {
-		cand, idx, err := a.cand, a.idx, a.err
+		cand, idx, err, s := a.cand, a.idx, a.err, a.s
 		inner := cand.inner != nil && !rxReported(&c.reported, cand.inner)
-		dialFailed = func() { c.s.dialFailed(cand, idx, err, inner) }
+		dialFailed = func() { s.dialFailed(cand, idx, err, inner) }
 	}
 	if c.racingLocked() && !c.laterLiveLocked(a) {
 		c.startLocked(now)
@@ -489,7 +497,7 @@ func (c *rxRelayConn) logFailed(now time.Time, what string) {
 		return
 	}
 	log.Infoln("[SmartLite] %s: %s %s (%s), %d attempt(s) failed too: %s, no penalty",
-		c.s.f.Name(), first.cand, rxDescribe(first, now), c.meta.RemoteAddress(), n-1, what)
+		c.name, first.cand, rxDescribe(first, now), c.meta.RemoteAddress(), n-1, what)
 }
 
 func (c *rxRelayConn) closedByCaller() bool {
@@ -524,10 +532,10 @@ func (c *rxRelayConn) run(a *rxAttempt) {
 	if a.cand.inner != nil {
 		a.cand.inner.rx.addWaiter(a.cand.leaf, a)
 	}
-	degraded := !c.s.addWaiting(a.cand.member, a)
+	degraded := !a.s.addWaiting(a.cand.member, a)
 	var budget time.Duration
 	if a.idx != 0 {
-		budget = c.s.budget(a.cand)
+		budget = a.s.budget(a.cand)
 	}
 	c.mu.Lock()
 	if a.idx != 0 {
@@ -745,7 +753,7 @@ func (c *rxRelayConn) commitLocked(w *rxAttempt, mode rxCommitMode, now time.Tim
 		w.end = now
 	}
 	c.endLocked(w)
-	c.winner, c.phase = w, rxRlPass
+	c.winner, c.cur, c.phase = w, w, rxRlPass // no first route left pointing at a closed loser
 	c.pending, c.readErr = w.reply, w.replyErr
 	if c.readErr == nil && (w.state == rxAtFailed || w.state == rxAtTimedOut) {
 		c.readErr = w.err // a first attempt that failed after part of a reply (§12.3)
@@ -829,6 +837,14 @@ func (c *rxRelayConn) commitLocked(w *rxAttempt, mode rxCommitMode, now time.Tim
 			c.wit = &rxWitnesses{recs: recs, w: wRec, commitAt: now, n: len(witnesses)}
 		}
 	}
+	// the group is needed until this post, the late proofs and the witnesses are done
+	c.holds = 1
+	if c.late != nil {
+		c.holds++
+	}
+	if c.wit != nil {
+		c.holds++
+	}
 	c.bumpLocked()
 	return func() {
 		for _, cancel := range cancels {
@@ -858,6 +874,24 @@ func (c *rxRelayConn) commitLocked(w *rxAttempt, mode rxCommitMode, now time.Tim
 		if mode == rxCommitValid && recs != nil && len(witnesses) == 0 {
 			c.settle(recs, wRec, now, now)
 		}
+		c.drop()
+	}
+}
+
+// drop ends one piece of work that needed the group after the commit. With none left,
+// the connection lets go of the group, the callers' adapters and the plan's nodes: a
+// long-lived connection must not keep a reloaded configuration (and its providers)
+// alive. It keeps its winner's connection only.
+func (c *rxRelayConn) drop() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.holds--; c.holds > 0 {
+		return
+	}
+	c.s, c.chains, c.reported, c.plan = nil, nil, nil, nil
+	if w := c.winner; w != nil {
+		c.attempts = []*rxAttempt{w}
+		w.s, w.cand = nil, rxCand{}
 	}
 }
 
@@ -903,7 +937,10 @@ func (c *rxRelayConn) witnessDone(a *rxAttempt, proven bool, err error) {
 		r.state, r.end, r.err, r.connected = a.state, a.end, err, a.connected
 		if wit.n--; wit.n == 0 {
 			c.wit = nil
-			settle = func() { c.settle(wit.recs, wit.w, wit.commitAt, wit.commitAt) }
+			settle = func() {
+				c.settle(wit.recs, wit.w, wit.commitAt, wit.commitAt)
+				c.drop()
+			}
 		}
 	}
 	c.unlock(nil)
@@ -919,7 +956,12 @@ func (c *rxRelayConn) witnessDone(a *rxAttempt, proven bool, err error) {
 // settle hands out the proofs of a fixed winner and logs a relay.
 func (c *rxRelayConn) settle(recs []rxRec, w rxRec, commitAt, tw time.Time) {
 	proven := rxProven(recs, w, commitAt, tw)
+	c.mu.Lock()
 	s := c.s
+	c.mu.Unlock()
+	if s == nil {
+		return
+	}
 	if w.idx != 0 {
 		first := recs[0]
 		note := ""
@@ -1269,6 +1311,7 @@ func (c *rxRelayConn) settleLate(late *rxLate) {
 	c.late = nil
 	c.mu.Unlock()
 	c.settle(late.recs, late.w, late.commitAt, time.Now())
+	c.drop()
 }
 
 // passConn returns the winner once the coordinator only passes data through.
@@ -1357,6 +1400,7 @@ func (c *rxRelayConn) Close() error {
 	if c.timer != nil {
 		c.timer.Stop()
 	}
+	lateDropped := c.late != nil // its proofs are not given out: its hold ends here
 	c.hello, c.extra, c.pending, c.late, c.onRoute, c.unsent = nil, nil, nil, nil, nil, nil
 	c.bumpLocked()
 	c.unlock(func() {
@@ -1365,6 +1409,9 @@ func (c *rxRelayConn) Close() error {
 		}
 		for _, cl := range closes {
 			_ = cl.Close()
+		}
+		if lateDropped {
+			c.drop()
 		}
 	})
 	return nil
@@ -1538,10 +1585,11 @@ func (c *rxRelayConn) RemoteDestination() string { return c.current().RemoteDest
 func (c *rxRelayConn) AppendToChains(a C.ProxyAdapter) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.chains = append(c.chains, a)
 	if c.phase == rxRlPass {
 		c.winner.conn.AppendToChains(a)
+		return
 	}
+	c.chains = append(c.chains, a)
 }
 
 // RXOnRoute registers fn to run once the route is fixed (at once if it is): the

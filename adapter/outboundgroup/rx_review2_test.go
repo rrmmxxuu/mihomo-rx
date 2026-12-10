@@ -663,3 +663,47 @@ func TestRXRetiredFallbackDoesNotListen(t *testing.T) {
 		assert.False(t, rxListening(inner, e.s))
 	})
 }
+
+// rxReleased reports whether an established relay connection holds nothing but its
+// winner: no group, no callers' adapters, no losers, no closed first route.
+func rxReleased(c C.Conn) bool {
+	rc := c.(*rxRelayConn)
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	return rc.s == nil && rc.chains == nil && len(rc.attempts) == 1 && rc.cur == rc.winner &&
+		rc.winner != nil && rc.winner.s == nil && rc.winner.cand.member == nil
+}
+
+// Review 2, item 10: a long-lived relayed connection keeps neither the losers nor the
+// group (and through it the configuration and its providers) once the blame is done.
+func TestRXRelayReleasesAfterBlame(t *testing.T) {
+	t.Run("a race won by the second route, a witness first", func(t *testing.T) {
+		ok, hole := rxServe(t, rxTLSServer(0)), rxServe(t, rxBlackhole)
+		f, _ := rxFbGroup(t, rxRelayOpt, rxLeaf("a", rxTo(hole), 100), rxLeaf("b", rxTo(ok), 100))
+		c, err := f.DialContext(context.Background(), rxMeta(t))
+		require.NoError(t, err)
+		defer c.Close()
+		_, err = rxExchangeTLS(t, c, rxClientHello(false, 0), 0, 2*time.Second)
+		require.NoError(t, err)
+		require.Eventually(t, func() bool { return rxReleased(c) }, 2*time.Second, 5*time.Millisecond)
+		assert.Equal(t, C.Chain{"b", "fb"}, c.Chains(), "the winner keeps its chains")
+		_, err = c.Write([]byte("ping"))
+		require.NoError(t, err)
+		got := make([]byte, 4)
+		_, err = io.ReadFull(c, got)
+		require.NoError(t, err)
+		assert.Equal(t, "ping", string(got))
+	})
+	t.Run("a direct route after its first byte", func(t *testing.T) {
+		echo := rxServe(t, func(c net.Conn) { _, _ = io.Copy(c, c) })
+		f, _ := rxFbGroup(t, rxRelayOpt, rxLeaf("a", rxTo(echo), 100), rxLeaf("b", rxTo(echo), 100))
+		c, err := f.DialContext(context.Background(), rxMeta(t))
+		require.NoError(t, err)
+		defer c.Close()
+		_, err = c.Write([]byte("GET / HTTP/1.1\r\n\r\n"))
+		require.NoError(t, err)
+		_, err = io.ReadFull(c, make([]byte, 4))
+		require.NoError(t, err)
+		require.Eventually(t, func() bool { return rxReleased(c) }, 2*time.Second, 5*time.Millisecond)
+	})
+}

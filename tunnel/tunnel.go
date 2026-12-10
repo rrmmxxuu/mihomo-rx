@@ -238,6 +238,7 @@ func UpdateProxies(newProxies map[string]C.Proxy, newProviders map[string]P.Prox
 	proxies = newProxies
 	providers = newProviders
 	configMux.Unlock()
+	rxRetire(oldProxies, newProxies) // mihomo-rx
 	return
 }
 
@@ -738,6 +739,9 @@ func shouldStopRetry(err error) bool {
 		return true
 	}
 	if errors.Is(err, loopback.ErrReject) {
+		return true
+	}
+	if errors.Is(err, C.ErrRXPlanExhausted) { // mihomo-rx: one relay plan per connection
 		return true
 	}
 	return false

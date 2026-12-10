@@ -4,6 +4,8 @@ package adapter
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"time"
 
@@ -14,9 +16,11 @@ import (
 	"github.com/metacubex/http"
 )
 
-// rxTrace adds a trace to the test context when the adapter supports recheck, so the
-// group can record which member the test went through.
+// rxTrace marks the test context as a probe (rx8: never relayed, avoided or blamed) and
+// adds a trace when the adapter supports recheck, so the group can record which member
+// the test went through.
 func (p *Proxy) rxTrace(ctx context.Context) context.Context {
+	ctx = C.WithRXProbe(ctx)
 	if _, ok := p.ProxyAdapter.(C.URLTestRechecker); !ok {
 		return ctx
 	}
@@ -53,17 +57,32 @@ func (p *Proxy) rxRecheck(ctx context.Context, url string, expectedStatus utils.
 // rxProbe is Proxy.URLTest's measurement through another proxy, without recording it
 // in any history: the result belongs to this one recheck only.
 func rxProbe(ctx context.Context, through C.Proxy, url string, expectedStatus utils.IntRanges[uint16]) (uint16, bool) {
-	unifiedDelay := UnifiedDelay.Load() // snapshot before dialing, as Proxy.URLTest does
+	// snapshot before dialing, as Proxy.URLTest does
+	t, err := rxMeasure(ctx, through, url, expectedStatus, UnifiedDelay.Load())
+	return t, err == nil
+}
 
+// errRXStatus is a response whose status the probe did not expect.
+var errRXStatus = errors.New("unexpected status")
+
+// RXColdProbe (rx8) is one cold measurement through the given proxy: a new connection,
+// timed from the dial to the first response, with no UnifiedDelay second request. It
+// records nothing (no delay history, no recheck, no dial-failure callback of a group)
+// and marks the context as a probe, so no group on the way relays or blames it.
+func RXColdProbe(ctx context.Context, through C.Proxy, url string, expectedStatus utils.IntRanges[uint16]) (uint16, error) {
+	return rxMeasure(C.WithRXProbe(ctx), through, url, expectedStatus, false)
+}
+
+func rxMeasure(ctx context.Context, through C.Proxy, url string, expectedStatus utils.IntRanges[uint16], unifiedDelay bool) (uint16, error) {
 	addr, err := urlToMetadata(url)
 	if err != nil {
-		return 0, false
+		return 0, err
 	}
 
 	start := time.Now()
 	instance, err := through.DialContext(ctx, &addr)
 	if err != nil {
-		return 0, false
+		return 0, err
 	}
 	defer func() {
 		_ = instance.Close()
@@ -71,13 +90,13 @@ func rxProbe(ctx context.Context, through C.Proxy, url string, expectedStatus ut
 
 	req, err := http.NewRequest(http.MethodHead, url, nil)
 	if err != nil {
-		return 0, false
+		return 0, err
 	}
 	req = req.WithContext(ctx)
 
 	tlsConfig, err := ca.GetTLSConfig(ca.Option{})
 	if err != nil {
-		return 0, false
+		return 0, err
 	}
 
 	transport := &http.Transport{
@@ -101,7 +120,7 @@ func rxProbe(ctx context.Context, through C.Proxy, url string, expectedStatus ut
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, false
+		return 0, err
 	}
 	_ = resp.Body.Close()
 
@@ -115,11 +134,11 @@ func rxProbe(ctx context.Context, through C.Proxy, url string, expectedStatus ut
 	}
 
 	if expectedStatus != nil && !expectedStatus.Check(uint16(resp.StatusCode)) {
-		return 0, false
+		return 0, fmt.Errorf("%w %d", errRXStatus, resp.StatusCode)
 	}
 	t := uint16(time.Since(start) / time.Millisecond)
 	if t == 0 {
 		t = 1
 	}
-	return t, true
+	return t, nil
 }

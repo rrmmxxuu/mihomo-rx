@@ -3,6 +3,7 @@ package statistic
 import (
 	"io"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
@@ -31,6 +32,8 @@ type TrackerInfo struct {
 	ProviderChain C.Chain      `json:"providerChains"`
 	Rule          string       `json:"rule"`
 	RulePayload   string       `json:"rulePayload"`
+
+	rxMu sync.RWMutex // mihomo-rx: Chain, ProviderChain and Metadata.RemoteDst change once at a relay's commit
 }
 
 type tcpTracker struct {
@@ -150,6 +153,7 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
 	}
 
 	manager.Join(t)
+	t.TrackerInfo.rxWatchRoute(conn) // mihomo-rx
 	return t
 }
 

@@ -7,8 +7,10 @@ package outboundgroup
 // (0-RTT), a malformed one, a bigger one or anything that is not TLS is not replayed:
 // such a connection keeps the route that connected first (dial-phase relay only).
 //
-// A reply wins only when its first record is a handshake record carrying a ServerHello
-// (a HelloRetryRequest has the same message type). An alert or any other byte is not
+// A ClientHello is replayed only when its last record ends exactly where the message
+// ends (nothing else rides along). A reply wins only when its first record is a
+// handshake record whose length covers a handshake header and whose message is a
+// ServerHello (a HelloRetryRequest has the same message type). An alert or any other byte is not
 // a win and not evidence against anyone.
 
 const (
@@ -95,6 +97,9 @@ func rxClassifyHello(b []byte) (kind rxHelloKind, n int, need int, why string) {
 				return rxHelloNo, 0, 0, "not a ClientHello"
 			}
 			if l := 4 + (int(p[1])<<16 | int(p[2])<<8 | int(p[3])); l <= rl {
+				if l != rl { // more after the ClientHello in its record: not ours to replay
+					return rxHelloNo, 0, 0, "ClientHello record carries more"
+				}
 				if early, ok := rxHelloEarlyData(p[4:l]); !ok {
 					return rxHelloNo, 0, 0, "malformed ClientHello"
 				} else if early {
@@ -115,6 +120,9 @@ func rxClassifyHello(b []byte) (kind rxHelloKind, n int, need int, why string) {
 			}
 		}
 		if msgLen >= 0 && len(msg) >= msgLen {
+			if len(msg) != msgLen { // the last record carries more after the ClientHello
+				return rxHelloNo, 0, 0, "ClientHello record carries more"
+			}
 			if early, ok := rxHelloEarlyData(msg[4:msgLen]); !ok {
 				return rxHelloNo, 0, 0, "malformed ClientHello"
 			} else if early {
@@ -181,5 +189,7 @@ func rxHelloEarlyData(body []byte) (early bool, ok bool) {
 // rxIsServerHello reports whether a reply's first bytes are a handshake record carrying
 // a ServerHello (or a HelloRetryRequest, which has the same type).
 func rxIsServerHello(b []byte) bool {
-	return len(b) >= rxReplyJudgeSize && b[0] == rxTLSHandshake && b[1] == 0x03 && b[5] == rxHSServerHello
+	return len(b) >= rxReplyJudgeSize && b[0] == rxTLSHandshake && b[1] == 0x03 &&
+		int(b[3])<<8|int(b[4]) >= 4 && // the record holds at least a handshake header
+		b[5] == rxHSServerHello
 }

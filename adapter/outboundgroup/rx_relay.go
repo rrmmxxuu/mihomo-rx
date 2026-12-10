@@ -1,0 +1,1356 @@
+package outboundgroup
+
+// mihomo-rx (rx8): one coordinator per TCP connection through a fallback group with
+// failover: true. It owns the connection's relay plan (rx_fallback.go: plan) of up to
+// four attempts in cost order:
+//
+//	a0 first member's node      starts at 0
+//	a1 its other node           T0 = clamp(2 x median delay of a0's node, 1.0 s, 1.5 s)
+//	a2 second member            T0 + 1 s
+//	a3 third member             T0 + 2 s
+//
+// An attempt that fails outright (refused, reset, dial error), answers with something
+// else than a ServerHello, or is proven bad on another connection moves the next one
+// up to now. One absolute deadline, first dial + 5 s (never past the caller's),
+// bounds every dial, replay and first read; the winner leaves it.
+//
+// DialContext returns once one attempt connected (the dial-phase relay). If the
+// client's first bytes are a replayable TLS ClientHello (rx_tls.go), every attempt that
+// connects gets it, and the first valid reply (a ServerHello) wins; the others are
+// closed by the coordinator or, arriving late, by their own goroutine. Other first
+// bytes keep the route that connected first. Until the winner is fixed, the client's
+// reads wait and its writes after the ClientHello are held; the winner's first bytes
+// are delivered once, in order, and only then can sing's copy unwrap the connection.
+//
+// Goroutines: each attempt that starts gets one, which dials. The first route that
+// connects is served by the caller's own goroutines (the write completing the
+// ClientHello replays it and reads the reply inline), so a connection whose first
+// route answers in time costs one short-lived goroutine, as rx7's dial did. Timers:
+// one time.AfterFunc for the next slot or the deadline.
+//
+// Locks: c.mu guards the state. No I/O, close or group callback runs under it, except
+// SetDeadline and AppendToChains on the winner (no I/O; their order matters). Lock
+// order: c.mu before the groups' waiting registries (wmu, rxFb.mu), never after.
+//
+// Blame (§4.3, §12.5): an attempt is proven bad by the winner when it failed outright,
+// or when it had its own budget in full without a valid reply, the winner started no
+// earlier and answered within that budget of its own start. Same node: no proof. A
+// cancelled attempt or an unfinished replay proves nothing, so a loser still dialing or
+// reading whose budget is not over at the commit stays on as a witness until it is
+// (rxWitnesses); the proofs wait for the last witness.
+// Between two nodes of one url-test member the proof goes to that group (charge, as in
+// rx7); across members, every member whose attempts were all proven bad gets a member
+// proof (per-target avoidance, verification cue). All attempts failing blames nobody.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/metacubex/mihomo/common/buf"
+	N "github.com/metacubex/mihomo/common/net"
+	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/log"
+)
+
+const rxReplyReadSize = 16 << 10 // pooled; only the bytes read are kept
+
+type rxRelayPhase uint8
+
+const (
+	rxRlDialing rxRelayPhase = iota // no route connected yet: DialContext waits
+	rxRlIdle                        // a route connected; the client's first bytes are undecided
+	rxRlArmed                       // a replayable ClientHello: racing for the first valid reply
+	rxRlPass                        // the winner is fixed
+	rxRlFailed                      // every attempt failed
+)
+
+type rxAtState uint8
+
+const (
+	rxAtDialing rxAtState = iota
+	rxAtConnected
+	rxAtReplaying
+	rxAtReading
+	rxAtWon       // chosen
+	rxAtInvalid   // answered, not with a ServerHello
+	rxAtFailed    // outright failure
+	rxAtTimedOut  // the plan's deadline passed
+	rxAtCancelled // stopped by the coordinator
+	rxAtWitness   // lost, but kept until its own budget ends to prove or clear its node
+)
+
+func (s rxAtState) live() bool { return s <= rxAtReading }
+
+type rxAttempt struct {
+	c      *rxRelayConn
+	idx    int
+	cand   rxCand
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	// guarded by c.mu
+	budget     time.Duration
+	start      time.Time
+	end        time.Time
+	state      rxAtState
+	connected  bool
+	conn       C.Conn
+	connClosed bool
+	err        error
+	reply      []byte
+	registered bool
+	witEnd     time.Time // a witness: when its budget ends
+}
+
+// rxWaiter: the attempt waits for its node's first answer.
+func (a *rxAttempt) rxWaitTarget() string { return a.c.target }
+func (a *rxAttempt) provenBad()           { a.c.onProvenBad(a) }
+
+func (a *rxAttempt) unregister() {
+	if a.cand.inner != nil {
+		a.cand.inner.rx.removeWaiter(a.cand.leaf, a)
+	}
+	a.c.s.removeWaiting(a.cand.member.Name(), a)
+}
+
+type rxCommitMode uint8
+
+const (
+	rxCommitValid    rxCommitMode = iota // a ServerHello won the race
+	rxCommitDirect                       // nothing to replay: the route that connected first
+	rxCommitFallback                     // no valid reply anywhere: the first that answered
+)
+
+// rxRec is an attempt as it stood when the winner was fixed, for the proofs.
+type rxRec struct {
+	idx       int
+	cand      rxCand
+	budget    time.Duration
+	start     time.Time
+	end       time.Time
+	state     rxAtState
+	connected bool
+	err       error
+}
+
+// rxWitnesses holds the proofs of a race won while losers still had budget left. A
+// loser that was dialing or reading its first reply, whose budget was not over yet and
+// whose node the winner could prove bad, keeps running until that budget ends (§12.5:
+// only an attempt that used up its own budget counts): no answer by then, or an
+// outright failure, proves it; an answer, or a dial that completes, clears it. The
+// proofs are handed out when the last witness is done.
+type rxWitnesses struct {
+	recs     []rxRec
+	w        rxRec
+	commitAt time.Time
+	n        int
+}
+
+// rxLate holds the proofs of a direct commit until the winner's first byte.
+type rxLate struct {
+	recs     []rxRec
+	w        rxRec
+	commitAt time.Time
+}
+
+type rxRelayConn struct {
+	s        *rxFb
+	meta     C.Metadata
+	target   string
+	gen      uint64
+	plan     []rxCand
+	t0       time.Duration
+	base     context.Context // the caller's values, without its deadline
+	start    time.Time
+	deadline time.Time
+
+	mu        sync.Mutex
+	changed   chan struct{} // closed and replaced on every change waiters care about
+	phase     rxRelayPhase
+	attempts  []*rxAttempt
+	ended     []*rxAttempt // to unregister outside the lock
+	timer     *time.Timer
+	cur       *rxAttempt // the route that connected first
+	winner    *rxAttempt
+	hello     []byte // the client's first bytes; the ClientHello block once armed
+	extra     []byte // client bytes after the ClientHello block, for the winner
+	wrote     bool
+	pending   []byte // the winner's first bytes, not read yet
+	failErr   error
+	late      *rxLate
+	wit       *rxWitnesses
+	closed    bool
+	readDL    time.Time
+	writeDL   time.Time
+	writeShut bool
+	chains    []C.ProxyAdapter
+	onRoute   []func(C.Connection)
+}
+
+var _ C.Conn = (*rxRelayConn)(nil)
+
+// dialRelay runs the plan until a route connects or the plan fails.
+func (s *rxFb) dialRelay(ctx context.Context, metadata *C.Metadata, plan []rxCand, target string, gen uint64) (C.Conn, error) {
+	now := time.Now()
+	c := &rxRelayConn{
+		s:       s,
+		meta:    *metadata,
+		target:  target,
+		gen:     gen,
+		plan:    plan,
+		t0:      s.budget(plan[0]),
+		base:    rxDetached{ctx},
+		start:   now,
+		changed: make(chan struct{}),
+	}
+	c.deadline = now.Add(s.timing.deadline)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(c.deadline) {
+		c.deadline = dl
+	}
+	c.mu.Lock()
+	c.startLocked(now)
+	c.timer = time.AfterFunc(c.nextEventLocked(now), c.onTimer)
+	ch := c.changed
+	c.mu.Unlock()
+	for {
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			_ = c.Close()
+			return nil, ctx.Err()
+		}
+		c.mu.Lock()
+		switch c.phase {
+		case rxRlDialing:
+			ch = c.changed
+			c.mu.Unlock()
+			continue
+		case rxRlFailed:
+			err := c.failErr
+			c.mu.Unlock()
+			_ = c.Close()
+			return nil, err
+		}
+		c.mu.Unlock()
+		c.AppendToChains(s.f)
+		return c, nil
+	}
+}
+
+func (c *rxRelayConn) bumpLocked() {
+	close(c.changed)
+	c.changed = make(chan struct{})
+}
+
+// unlock releases c.mu, then unregisters the attempts that ended and runs post.
+func (c *rxRelayConn) unlock(post func()) {
+	ended := c.ended
+	c.ended = nil
+	c.mu.Unlock()
+	for _, a := range ended {
+		a.unregister()
+	}
+	if post != nil {
+		post()
+	}
+}
+
+func (c *rxRelayConn) endLocked(a *rxAttempt) {
+	if a.registered {
+		a.registered = false
+		c.ended = append(c.ended, a)
+	}
+}
+
+// slot is when attempt i starts at the latest, counted from the first dial.
+func (c *rxRelayConn) slot(i int) time.Duration {
+	if i == 0 {
+		return 0
+	}
+	return c.t0 + time.Duration(i-1)*c.s.timing.step
+}
+
+func (c *rxRelayConn) racingLocked() bool {
+	return c.phase == rxRlDialing || c.phase == rxRlArmed
+}
+
+// startLocked starts the next attempt of the plan (the one cursor: every way of
+// advancing goes through it, so no attempt starts twice).
+func (c *rxRelayConn) startLocked(now time.Time) bool {
+	idx := len(c.attempts)
+	if idx >= len(c.plan) || c.closed {
+		return false
+	}
+	a := &rxAttempt{c: c, idx: idx, cand: c.plan[idx], start: now, state: rxAtDialing}
+	if idx == 0 {
+		a.budget = c.t0
+	}
+	a.ctx, a.cancel = context.WithDeadline(C.WithRXCoordinated(c.base), c.deadline)
+	c.attempts = append(c.attempts, a)
+	go c.run(a)
+	return true
+}
+
+func (c *rxRelayConn) startDueLocked(now time.Time) {
+	for len(c.attempts) < len(c.plan) && now.Sub(c.start) >= c.slot(len(c.attempts)) {
+		c.startLocked(now)
+	}
+}
+
+// nextEventLocked is the time until the next slot (while racing) or the deadline.
+func (c *rxRelayConn) nextEventLocked(now time.Time) time.Duration {
+	at := c.deadline
+	if c.racingLocked() && len(c.attempts) < len(c.plan) {
+		if slot := c.start.Add(c.slot(len(c.attempts))); slot.Before(at) {
+			at = slot
+		}
+	}
+	if d := at.Sub(now); d > 0 {
+		return d
+	}
+	return 0
+}
+
+func (c *rxRelayConn) onTimer() {
+	c.mu.Lock()
+	if c.closed || c.phase >= rxRlPass {
+		c.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	if !now.Before(c.deadline) {
+		c.unlock(c.expireLocked(now))
+		return
+	}
+	if c.racingLocked() {
+		c.startDueLocked(now)
+	}
+	c.timer.Reset(c.nextEventLocked(now))
+	c.mu.Unlock()
+}
+
+// expireLocked: the plan's deadline passed without a winner.
+func (c *rxRelayConn) expireLocked(now time.Time) func() {
+	if c.phase == rxRlIdle { // the client has sent nothing to race with: keep what connected
+		return c.commitLocked(c.cur, rxCommitDirect, now)
+	}
+	var closes []io.Closer
+	for _, a := range c.attempts {
+		if a.state.live() {
+			a.state, a.end = rxAtTimedOut, now
+			c.endLocked(a)
+			if a.conn != nil && !a.connClosed {
+				a.connClosed = true
+				closes = append(closes, a.conn)
+			}
+		}
+	}
+	post := c.exhaustLocked(now)
+	return func() {
+		for _, cl := range closes {
+			_ = cl.Close()
+		}
+		post()
+	}
+}
+
+// laterLiveLocked reports whether an attempt started after a is still running: a's
+// replacement is already on its way.
+func (c *rxRelayConn) laterLiveLocked(a *rxAttempt) bool {
+	for _, b := range c.attempts[a.idx+1:] {
+		if b.state.live() {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *rxRelayConn) liveLocked() bool {
+	for _, a := range c.attempts {
+		if a.state.live() {
+			return true
+		}
+	}
+	return false
+}
+
+// endedLocked follows an attempt that ended without winning: the next one starts now,
+// and with nothing left running the plan is over.
+func (c *rxRelayConn) endedLocked(a *rxAttempt, now time.Time) func() {
+	c.endLocked(a)
+	var closeConn C.Conn
+	if a.state != rxAtInvalid && a.conn != nil && !a.connClosed { // an answer stays open: it may be all there is
+		a.connClosed = true
+		closeConn = a.conn
+	}
+	var dialFailed func()
+	if a.state == rxAtFailed && !a.connected {
+		cand, idx, err := a.cand, a.idx, a.err
+		dialFailed = func() { c.s.dialFailed(cand, idx, err) }
+	}
+	if c.racingLocked() && !c.laterLiveLocked(a) {
+		c.startLocked(now)
+	}
+	var exhausted func()
+	if c.racingLocked() && !c.liveLocked() && len(c.attempts) >= len(c.plan) {
+		exhausted = c.exhaustLocked(now)
+	} else if c.timer != nil && c.racingLocked() {
+		c.timer.Reset(c.nextEventLocked(now))
+	}
+	c.bumpLocked()
+	return func() {
+		if closeConn != nil {
+			_ = closeConn.Close()
+		}
+		if dialFailed != nil {
+			dialFailed()
+		}
+		if exhausted != nil {
+			exhausted()
+		}
+	}
+}
+
+// exhaustLocked ends a plan without a valid reply. The client gets the first answer
+// there was (an alert, say), else an error that stops the tunnel's own retry.
+func (c *rxRelayConn) exhaustLocked(now time.Time) func() {
+	for _, a := range c.attempts {
+		if a.state == rxAtInvalid && a.conn != nil && !a.connClosed {
+			post := c.commitLocked(a, rxCommitFallback, now)
+			return func() {
+				post()
+				c.logFailed(now, "the first answer is passed on")
+			}
+		}
+	}
+	var first error
+	for _, a := range c.attempts {
+		if a.err != nil {
+			first = a.err
+			break
+		}
+	}
+	if first == nil {
+		first = fmt.Errorf("no reply in %dms", now.Sub(c.start).Milliseconds())
+	}
+	c.phase = rxRlFailed
+	c.failErr = fmt.Errorf("%w: %w", C.ErrRXPlanExhausted, first)
+	c.hello, c.extra = nil, nil
+	if c.timer != nil {
+		c.timer.Stop()
+	}
+	var cancels []context.CancelFunc
+	var closes []io.Closer
+	for _, a := range c.attempts {
+		cancels = append(cancels, a.cancel)
+		if a.conn != nil && !a.connClosed {
+			a.connClosed = true
+			closes = append(closes, a.conn)
+		}
+	}
+	c.bumpLocked()
+	return func() {
+		for _, cancel := range cancels {
+			cancel()
+		}
+		for _, cl := range closes {
+			_ = cl.Close()
+		}
+		c.logFailed(now, "destination problem")
+	}
+}
+
+func (c *rxRelayConn) logFailed(now time.Time, what string) {
+	c.mu.Lock()
+	n := len(c.attempts)
+	var first rxRec
+	if n > 0 {
+		first = c.recLocked(c.attempts[0])
+	}
+	c.mu.Unlock()
+	if n == 0 || c.closedByCaller() {
+		return
+	}
+	log.Infoln("[rx] %s: %s %s (%s), %d attempt(s) failed too: %s, no penalty",
+		c.s.f.Name(), first.cand, rxDescribe(first, now), c.meta.RemoteAddress(), n-1, what)
+}
+
+func (c *rxRelayConn) closedByCaller() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
+}
+
+func (c *rxRelayConn) recLocked(a *rxAttempt) rxRec {
+	return rxRec{idx: a.idx, cand: a.cand, budget: a.budget, start: a.start, end: a.end,
+		state: a.state, connected: a.connected, err: a.err}
+}
+
+// rxDescribe says why an attempt did not win.
+func rxDescribe(r rxRec, at time.Time) string {
+	switch r.state {
+	case rxAtFailed:
+		if !r.connected {
+			return fmt.Sprintf("dial failed (%v)", r.err)
+		}
+		return fmt.Sprintf("closed before reply (%v)", r.err)
+	case rxAtInvalid:
+		return "answered without a handshake"
+	default:
+		return fmt.Sprintf("no reply in %dms", at.Sub(r.start).Milliseconds())
+	}
+}
+
+// run is an attempt's goroutine: dial, then (unless it is the route the caller's own
+// goroutines serve) replay the ClientHello and read the first reply.
+func (c *rxRelayConn) run(a *rxAttempt) {
+	if a.cand.inner != nil {
+		a.cand.inner.rx.addWaiter(a.cand.leaf, a)
+	}
+	c.s.addWaiting(a.cand.member.Name(), a)
+	var budget time.Duration
+	if a.idx != 0 {
+		budget = c.s.budget(a.cand)
+	}
+	c.mu.Lock()
+	if a.idx != 0 {
+		a.budget = budget
+	}
+	if !a.state.live() {
+		c.mu.Unlock()
+		a.unregister()
+		a.cancel()
+		return
+	}
+	a.registered = true
+	c.mu.Unlock()
+
+	m := c.meta // each attempt dials with its own copy
+	conn, err := a.cand.leaf.DialContext(a.ctx, &m)
+	if err == nil && a.cand.inner != nil {
+		conn.AppendToChains(a.cand.inner)
+	}
+
+	c.mu.Lock()
+	if a.state == rxAtWitness { // lost meanwhile: the dial's outcome is the evidence
+		if err == nil {
+			a.conn, a.connected = conn, true
+		}
+		c.mu.Unlock()
+		c.witnessDone(a, err != nil, err)
+		return
+	}
+	if a.state != rxAtDialing { // cancelled, timed out or closed meanwhile
+		c.unlock(nil)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return
+	}
+	now := time.Now()
+	if err != nil {
+		a.err, a.end = err, now
+		a.state = rxAtFailed
+		if errors.Is(a.ctx.Err(), context.DeadlineExceeded) {
+			a.state = rxAtTimedOut
+		}
+		c.unlock(c.endedLocked(a, now))
+		return
+	}
+	a.conn, a.connected, a.state = conn, true, rxAtConnected
+	if c.phase == rxRlDialing {
+		c.cur, c.phase = a, rxRlIdle
+		c.bumpLocked()
+		c.unlock(nil)
+		return // served by the caller's goroutines from now on
+	}
+	for c.phase == rxRlIdle && a.state == rxAtConnected {
+		ch := c.changed
+		c.mu.Unlock()
+		<-ch
+		c.mu.Lock()
+	}
+	armed := c.phase == rxRlArmed && a.state == rxAtConnected
+	c.unlock(nil)
+	if armed {
+		c.service(a)
+	}
+}
+
+// service replays the ClientHello on a and reads its first reply.
+func (c *rxRelayConn) service(a *rxAttempt) {
+	c.mu.Lock()
+	if a.state != rxAtConnected || c.phase != rxRlArmed {
+		c.mu.Unlock()
+		return
+	}
+	a.state = rxAtReplaying
+	hello, conn, dl := c.hello, a.conn, c.deadline
+	c.mu.Unlock()
+
+	_ = conn.SetWriteDeadline(dl)
+	_, err := conn.Write(hello)
+	var reply []byte
+	if err == nil {
+		c.mu.Lock()
+		if a.state != rxAtReplaying {
+			c.mu.Unlock()
+			return
+		}
+		// set before the state shows Reading, so a commit's witness deadline comes after
+		_ = conn.SetReadDeadline(dl)
+		a.state = rxAtReading
+		c.mu.Unlock()
+		reply, err = rxReadReply(conn)
+	}
+
+	c.mu.Lock()
+	if a.state == rxAtWitness { // lost meanwhile: an answer clears it, none proves it
+		c.mu.Unlock()
+		c.witnessDone(a, len(reply) == 0, err)
+		return
+	}
+	if a.state != rxAtReplaying && a.state != rxAtReading {
+		c.mu.Unlock()
+		return // lost or closed meanwhile; whoever ended it closes the connection
+	}
+	now := time.Now()
+	var post func()
+	switch {
+	case rxIsServerHello(reply) && c.phase == rxRlArmed:
+		a.reply = reply
+		post = c.commitLocked(a, rxCommitValid, now)
+	case len(reply) > 0:
+		a.state, a.reply, a.end = rxAtInvalid, reply, now
+		post = c.endedLocked(a, now)
+	default:
+		a.err, a.end, a.state = err, now, rxAtFailed
+		if rxIsTimeout(err) {
+			a.state = rxAtTimedOut
+		}
+		post = c.endedLocked(a, now)
+	}
+	c.unlock(post)
+}
+
+// rxReadReply reads until the first reply can be judged (6 bytes) or the connection
+// ends; it keeps exactly the bytes read.
+func rxReadReply(conn net.Conn) ([]byte, error) {
+	b := buf.NewSize(rxReplyReadSize)
+	defer b.Release()
+	p := b.FreeBytes()
+	have := 0
+	for have < rxReplyJudgeSize {
+		n, err := conn.Read(p[have:])
+		have += n
+		if err != nil {
+			if have > 0 {
+				break // judge what came; the error shows again on the next read
+			}
+			return nil, err
+		}
+	}
+	return append([]byte(nil), p[:have]...), nil
+}
+
+// commitLocked fixes the winner. The winner leaves the plan's deadline for the caller's
+// and gets the chains of the callers above; the rest are cancelled and closed by post.
+func (c *rxRelayConn) commitLocked(w *rxAttempt, mode rxCommitMode, now time.Time) func() {
+	var recs []rxRec
+	if mode != rxCommitFallback && len(c.attempts) > 1 {
+		recs = make([]rxRec, len(c.attempts))
+		for i, a := range c.attempts {
+			recs[i] = c.recLocked(a)
+		}
+	}
+	if w.state.live() {
+		w.state = rxAtWon
+		w.end = now
+	}
+	c.endLocked(w)
+	c.winner, c.phase = w, rxRlPass
+	c.pending, w.reply = w.reply, nil
+	c.hello = nil
+	if c.timer != nil {
+		c.timer.Stop()
+	}
+	var cancels []context.CancelFunc
+	var closes []io.Closer
+	var witnesses []*rxAttempt
+	for _, a := range c.attempts {
+		if a != w && mode == rxCommitValid && recs != nil && rxWitnessable(a, w, now) {
+			a.state, a.witEnd = rxAtWitness, a.start.Add(a.budget)
+			c.endLocked(a)
+			if a.conn != nil { // reading its reply: stop at the end of its budget
+				_ = a.conn.SetReadDeadline(a.witEnd)
+			}
+			witnesses = append(witnesses, a)
+			continue
+		}
+		cancels = append(cancels, a.cancel)
+		if a == w {
+			continue
+		}
+		if a.state.live() {
+			a.state, a.end = rxAtCancelled, now
+			c.endLocked(a)
+		}
+		if a.conn != nil && !a.connClosed {
+			a.connClosed = true
+			closes = append(closes, a.conn)
+		}
+	}
+	conn := w.conn
+	_ = conn.SetDeadline(time.Time{})
+	if !c.readDL.IsZero() {
+		_ = conn.SetReadDeadline(c.readDL)
+	}
+	if !c.writeDL.IsZero() {
+		_ = conn.SetWriteDeadline(c.writeDL)
+	}
+	for _, ad := range c.chains {
+		conn.AppendToChains(ad)
+	}
+	routes := c.onRoute
+	c.onRoute = nil
+	shut := c.writeShut
+	var wRec rxRec
+	if recs != nil {
+		wRec = recs[w.idx]
+		if mode == rxCommitDirect {
+			c.late = &rxLate{recs: recs, w: wRec, commitAt: now}
+		}
+		if len(witnesses) > 0 {
+			c.wit = &rxWitnesses{recs: recs, w: wRec, commitAt: now, n: len(witnesses)}
+		}
+	}
+	c.bumpLocked()
+	return func() {
+		for _, cancel := range cancels {
+			cancel()
+		}
+		for _, cl := range closes {
+			_ = cl.Close()
+		}
+		if shut {
+			if ok, _ := rxCloseWrite(conn); !ok {
+				_ = conn.Close()
+			}
+		}
+		for _, fn := range routes {
+			fn(c)
+		}
+		if mode != rxCommitFallback {
+			c.s.carried(w.cand.member)
+			c.s.f.rxOnDialSuccess()
+		}
+		for _, a := range witnesses {
+			if !a.connected { // dialing: the dial stops at the end of its budget
+				time.AfterFunc(a.witEnd.Sub(now), a.cancel)
+			}
+		}
+		if mode == rxCommitValid && recs != nil && len(witnesses) == 0 {
+			c.settle(recs, wRec, now, now)
+		}
+	}
+}
+
+// rxWitnessable reports whether loser a, at the commit of w, could still be proven bad
+// by w if it used up its budget: dialing or reading its reply, budget not over, w
+// started no earlier and answered within that budget, a different node.
+func rxWitnessable(a, w *rxAttempt, now time.Time) bool {
+	if a.state != rxAtDialing && a.state != rxAtReading {
+		return false
+	}
+	if a.budget <= 0 || now.Sub(a.start) >= a.budget || w.start.Before(a.start) || now.Sub(w.start) > a.budget {
+		return false
+	}
+	return a.cand.leaf != w.cand.leaf && a.cand.leaf.Name() != w.cand.leaf.Name()
+}
+
+// witnessDone records how a witness ended: proven (exhausted its budget, or failed
+// outright) or cleared (answered, or its dial completed). The last one settles.
+func (c *rxRelayConn) witnessDone(a *rxAttempt, proven bool, err error) {
+	c.mu.Lock()
+	if a.state != rxAtWitness {
+		c.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	a.end, a.err = now, err
+	a.state = rxAtCancelled
+	if proven {
+		a.state = rxAtFailed
+		if !now.Before(a.witEnd) {
+			a.state = rxAtTimedOut
+		}
+	}
+	var closeConn io.Closer
+	if a.conn != nil && !a.connClosed {
+		a.connClosed = true
+		closeConn = a.conn
+	}
+	wit := c.wit
+	var settle func()
+	if wit != nil && !c.closed {
+		r := &wit.recs[a.idx]
+		r.state, r.end, r.err, r.connected = a.state, a.end, err, a.connected
+		if wit.n--; wit.n == 0 {
+			c.wit = nil
+			settle = func() { c.settle(wit.recs, wit.w, wit.commitAt, wit.commitAt) }
+		}
+	}
+	c.unlock(nil)
+	a.cancel()
+	if closeConn != nil {
+		_ = closeConn.Close()
+	}
+	if settle != nil {
+		settle()
+	}
+}
+
+// settle hands out the proofs of a fixed winner and logs a relay.
+func (c *rxRelayConn) settle(recs []rxRec, w rxRec, commitAt, tw time.Time) {
+	proven := rxProven(recs, w, commitAt, tw)
+	s := c.s
+	if w.idx != 0 {
+		first := recs[0]
+		note := ""
+		if len(proven) == 0 {
+			note = ", no penalty"
+		}
+		log.Infoln("[rx] %s: %s %s (%s), retried via %s: ok%s",
+			s.f.Name(), first.cand, rxDescribe(first, commitAt), c.meta.RemoteAddress(), w.cand, note)
+	}
+	if len(proven) == 0 || c.target == "" || !s.genIs(c.gen) {
+		return
+	}
+	// node proofs within the winner's url-test member go to that group
+	for _, r := range proven {
+		if r.cand.inner != nil && r.cand.inner == w.cand.inner {
+			r.cand.inner.rx.charge(r.cand.inner, r.cand.leaf, c.target)
+		}
+	}
+	// member proofs: every other member whose attempts were all proven bad
+	for i, r := range recs {
+		m := r.cand.member
+		if m == w.cand.member || rxSeenMember(recs[:i], m) {
+			continue
+		}
+		all := true
+		for _, q := range recs {
+			if q.cand.member == m && !rxInRecs(proven, q.idx) {
+				all = false
+				break
+			}
+		}
+		if all {
+			s.memberProof(m, c.target, w.cand.member)
+		}
+	}
+}
+
+func rxSeenMember(recs []rxRec, m C.Proxy) bool {
+	for _, r := range recs {
+		if r.cand.member == m {
+			return true
+		}
+	}
+	return false
+}
+
+func rxInRecs(recs []rxRec, idx int) bool {
+	for _, r := range recs {
+		if r.idx == idx {
+			return true
+		}
+	}
+	return false
+}
+
+// rxProven returns the attempts the winner w proves bad (see the file comment).
+func rxProven(recs []rxRec, w rxRec, commitAt, tw time.Time) []rxRec {
+	var out []rxRec
+	for _, r := range recs {
+		if r.idx == w.idx || r.cand.leaf == w.cand.leaf || r.cand.leaf.Name() == w.cand.leaf.Name() {
+			continue // the same node is no control for itself
+		}
+		switch r.state {
+		case rxAtFailed:
+			out = append(out, r)
+		case rxAtDialing, rxAtReading, rxAtTimedOut: // an unfinished replay proves nothing
+			at := commitAt
+			if r.end.After(at) { // a witness, ended after the commit
+				at = r.end
+			}
+			if r.budget > 0 && at.Sub(r.start) >= r.budget &&
+				!w.start.Before(r.start) && tw.Sub(w.start) <= r.budget {
+				out = append(out, r)
+			}
+		}
+	}
+	return out
+}
+
+// onProvenBad: a's node or member was proven bad elsewhere; unless its replacement is
+// already running, the next attempt starts now.
+func (c *rxRelayConn) onProvenBad(a *rxAttempt) {
+	c.mu.Lock()
+	if !a.state.live() || !c.racingLocked() || c.laterLiveLocked(a) {
+		c.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	c.startLocked(now)
+	c.timer.Reset(c.nextEventLocked(now))
+	c.bumpLocked()
+	c.mu.Unlock()
+}
+
+// waitLocked waits (lock held, released meanwhile) for a change or the caller's deadline
+// of the direction.
+func (c *rxRelayConn) waitLocked(read bool) error {
+	dl := c.writeDL
+	if read {
+		dl = c.readDL
+	}
+	ch := c.changed
+	if dl.IsZero() {
+		c.mu.Unlock()
+		<-ch
+		c.mu.Lock()
+		return nil
+	}
+	d := time.Until(dl)
+	if d <= 0 {
+		return os.ErrDeadlineExceeded
+	}
+	t := time.NewTimer(d)
+	c.mu.Unlock()
+	select {
+	case <-ch:
+		t.Stop()
+		c.mu.Lock()
+		return nil
+	case <-t.C:
+		c.mu.Lock()
+		return os.ErrDeadlineExceeded
+	}
+}
+
+// Write implements net.Conn.
+func (c *rxRelayConn) Write(b []byte) (int, error) {
+	c.mu.Lock()
+	for {
+		if c.closed {
+			c.mu.Unlock()
+			return 0, net.ErrClosed
+		}
+		switch c.phase {
+		case rxRlPass:
+			conn := c.winner.conn
+			c.mu.Unlock()
+			return conn.Write(b)
+		case rxRlFailed:
+			err := c.failErr
+			c.mu.Unlock()
+			return 0, err
+		case rxRlIdle:
+			return c.firstWriteLocked(b)
+		}
+		// armed: bytes after the ClientHello wait for the winner
+		if err := c.waitLocked(false); err != nil {
+			c.mu.Unlock()
+			return 0, err
+		}
+	}
+}
+
+// firstWriteLocked takes the client's first bytes (c.mu held, released on return).
+func (c *rxRelayConn) firstWriteLocked(b []byte) (int, error) {
+	c.wrote = true
+	now := time.Now()
+	if len(b) == 0 { // tunnel's handshake write without data
+		if len(c.hello) > 0 {
+			c.mu.Unlock()
+			return 0, nil
+		}
+		conn := c.cur.conn
+		c.unlock(c.commitLocked(c.cur, rxCommitDirect, now)) // nothing to replay
+		return conn.Write(b)
+	}
+	var kind rxHelloKind
+	var n, need int
+	if len(c.hello) == 0 {
+		kind, n, need, _ = rxClassifyHello(b)
+		switch kind {
+		case rxHelloReplay:
+			c.hello = append(make([]byte, 0, n), b[:n]...)
+			if len(b) > n {
+				c.extra = append([]byte(nil), b[n:]...)
+			}
+		case rxHelloMore:
+			size := need
+			if size < len(b) {
+				size = len(b)
+			}
+			c.hello = append(make([]byte, 0, size), b...)
+			c.mu.Unlock()
+			return len(b), nil
+		default:
+			conn := c.cur.conn
+			c.unlock(c.commitLocked(c.cur, rxCommitDirect, now))
+			return conn.Write(b)
+		}
+	} else {
+		appended := false
+		if len(c.hello)+len(b) > rxFailoverBufCap {
+			kind = rxHelloNo // too much to keep: pass through as upstream
+		} else {
+			c.hello = append(c.hello, b...)
+			appended = true
+			kind, n, _, _ = rxClassifyHello(c.hello)
+		}
+		switch kind {
+		case rxHelloReplay:
+			if len(c.hello) > n {
+				c.extra = append([]byte(nil), c.hello[n:]...)
+				c.hello = c.hello[:n:n]
+			}
+		case rxHelloMore:
+			c.mu.Unlock()
+			return len(b), nil
+		default:
+			data := c.hello // the kept bytes go first, in order
+			if !appended {
+				data = append(data, b...)
+			}
+			conn := c.cur.conn
+			c.unlock(c.commitLocked(c.cur, rxCommitDirect, now))
+			if _, err := conn.Write(data); err != nil {
+				return 0, err
+			}
+			return len(b), nil
+		}
+	}
+
+	// a replayable ClientHello: race
+	c.phase = rxRlArmed
+	c.startDueLocked(now)
+	c.timer.Reset(c.nextEventLocked(now))
+	cur := c.cur
+	c.bumpLocked() // routes that connected meanwhile wait in run: they replay now
+	c.mu.Unlock()
+	c.service(cur) // the first route is served here: no goroutine of its own
+
+	c.mu.Lock()
+	for {
+		if c.closed {
+			c.mu.Unlock()
+			return 0, net.ErrClosed
+		}
+		switch c.phase {
+		case rxRlPass:
+			extra, conn := c.extra, c.winner.conn
+			c.extra = nil
+			c.mu.Unlock()
+			if len(extra) > 0 {
+				if _, err := conn.Write(extra); err != nil {
+					return 0, err
+				}
+			}
+			return len(b), nil
+		case rxRlFailed:
+			err := c.failErr
+			c.mu.Unlock()
+			return 0, err
+		}
+		if err := c.waitLocked(false); err != nil {
+			c.mu.Unlock()
+			return 0, err
+		}
+	}
+}
+
+// Read implements net.Conn.
+func (c *rxRelayConn) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	for {
+		if c.closed {
+			c.mu.Unlock()
+			return 0, net.ErrClosed
+		}
+		switch c.phase {
+		case rxRlPass:
+			if len(c.pending) > 0 {
+				n := copy(p, c.pending)
+				c.pending = c.pending[n:]
+				if len(c.pending) == 0 {
+					c.pending = nil
+				}
+				c.mu.Unlock()
+				return n, nil
+			}
+			conn, late := c.winner.conn, c.late
+			c.mu.Unlock()
+			n, err := conn.Read(p)
+			if late != nil && n > 0 {
+				c.settleLate(late)
+			}
+			return n, err
+		case rxRlFailed:
+			err := c.failErr
+			c.mu.Unlock()
+			return 0, err
+		case rxRlIdle:
+			if !c.wrote { // a read before any write: the server speaks first
+				c.unlock(c.commitLocked(c.cur, rxCommitDirect, time.Now()))
+				c.mu.Lock()
+				continue
+			}
+		}
+		if err := c.waitLocked(true); err != nil {
+			c.mu.Unlock()
+			return 0, err
+		}
+	}
+}
+
+// settleLate gives the proofs of a direct commit once the winner sent its first byte.
+func (c *rxRelayConn) settleLate(late *rxLate) {
+	c.mu.Lock()
+	if c.late != late {
+		c.mu.Unlock()
+		return
+	}
+	c.late = nil
+	c.mu.Unlock()
+	c.settle(late.recs, late.w, late.commitAt, time.Now())
+}
+
+// passConn returns the winner once the coordinator only passes data through.
+func (c *rxRelayConn) passConn() C.Conn {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.phase == rxRlPass && !c.closed && len(c.pending) == 0 && c.late == nil {
+		return c.winner.conn
+	}
+	return nil
+}
+
+func (c *rxRelayConn) current() C.Conn {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.currentLocked()
+}
+
+func (c *rxRelayConn) currentLocked() C.Conn {
+	if c.winner != nil {
+		return c.winner.conn
+	}
+	if c.cur != nil {
+		return c.cur.conn
+	}
+	return nil
+}
+
+// ReadBuffer implements N.ExtendedReader.
+func (c *rxRelayConn) ReadBuffer(buffer *buf.Buffer) error {
+	if conn := c.passConn(); conn != nil {
+		return conn.ReadBuffer(buffer)
+	}
+	n, err := c.Read(buffer.FreeBytes())
+	buffer.Truncate(n)
+	if n > 0 && err == io.EOF {
+		return nil
+	}
+	return err
+}
+
+// WriteBuffer implements N.ExtendedWriter, with rx7's headroom check: the caller sized
+// buffer for the route current when its copy started, the winner may need more.
+func (c *rxRelayConn) WriteBuffer(buffer *buf.Buffer) error {
+	if conn := c.passConn(); conn != nil {
+		if buffer.Start() >= N.CalculateFrontHeadroom(conn) && buffer.FreeLen() >= N.CalculateRearHeadroom(conn) {
+			return conn.WriteBuffer(buffer)
+		}
+		defer buffer.Release()
+		_, err := conn.Write(buffer.Bytes())
+		return err
+	}
+	defer buffer.Release()
+	_, err := c.Write(buffer.Bytes())
+	return err
+}
+
+// Close implements net.Conn; it ends the plan and every route.
+func (c *rxRelayConn) Close() error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	now := time.Now()
+	var cancels []context.CancelFunc
+	var closes []io.Closer
+	for _, a := range c.attempts {
+		cancels = append(cancels, a.cancel)
+		if a.state.live() {
+			a.state, a.end = rxAtCancelled, now
+		}
+		c.endLocked(a)
+		if a.conn != nil && !a.connClosed {
+			a.connClosed = true
+			closes = append(closes, a.conn)
+		}
+	}
+	if c.timer != nil {
+		c.timer.Stop()
+	}
+	c.hello, c.extra, c.pending, c.late, c.wit, c.onRoute = nil, nil, nil, nil, nil, nil
+	c.bumpLocked()
+	c.unlock(func() {
+		for _, cancel := range cancels {
+			cancel()
+		}
+		for _, cl := range closes {
+			_ = cl.Close()
+		}
+	})
+	return nil
+}
+
+// CloseWrite half-closes the winner; before there is one, at the commit.
+func (c *rxRelayConn) CloseWrite() error {
+	c.mu.Lock()
+	if c.phase != rxRlPass || c.closed {
+		c.writeShut = true
+		c.mu.Unlock()
+		return nil
+	}
+	conn := c.winner.conn
+	c.mu.Unlock()
+	if ok, err := rxCloseWrite(conn); ok {
+		return err
+	}
+	return c.Close() // what N.Relay does for a connection without half-close
+}
+
+func (c *rxRelayConn) setDeadline(read, write bool, t time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if read {
+		c.readDL = t
+	}
+	if write {
+		c.writeDL = t
+	}
+	if c.phase != rxRlPass || c.closed {
+		c.bumpLocked() // waiters look at the new deadline
+		return nil
+	}
+	conn := c.winner.conn
+	switch {
+	case read && write:
+		return conn.SetDeadline(t)
+	case read:
+		return conn.SetReadDeadline(t)
+	default:
+		return conn.SetWriteDeadline(t)
+	}
+}
+
+func (c *rxRelayConn) SetDeadline(t time.Time) error      { return c.setDeadline(true, true, t) }
+func (c *rxRelayConn) SetReadDeadline(t time.Time) error  { return c.setDeadline(true, false, t) }
+func (c *rxRelayConn) SetWriteDeadline(t time.Time) error { return c.setDeadline(false, true, t) }
+
+func (c *rxRelayConn) LocalAddr() net.Addr  { return c.current().LocalAddr() }
+func (c *rxRelayConn) RemoteAddr() net.Addr { return c.current().RemoteAddr() }
+
+// Chains implements C.Connection: the winner's, or before it is fixed the route that
+// connected first with the callers' entries.
+func (c *rxRelayConn) Chains() C.Chain {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	conn := c.currentLocked()
+	if c.phase == rxRlPass {
+		return conn.Chains()
+	}
+	chain := append(C.Chain(nil), conn.Chains()...)
+	for _, a := range c.chains {
+		chain = append(chain, a.Name())
+	}
+	return chain
+}
+
+// ProviderChains implements C.Connection.
+func (c *rxRelayConn) ProviderChains() C.Chain {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	conn := c.currentLocked()
+	if c.phase == rxRlPass {
+		return conn.ProviderChains()
+	}
+	chain := append(C.Chain(nil), conn.ProviderChains()...)
+	for _, a := range c.chains {
+		chain = append(chain, a.ProxyInfo().ProviderName)
+	}
+	return chain
+}
+
+// RemoteDestination implements C.Connection.
+func (c *rxRelayConn) RemoteDestination() string { return c.current().RemoteDestination() }
+
+// AppendToChains implements C.Connection; the winner gets the entries when it is fixed.
+func (c *rxRelayConn) AppendToChains(a C.ProxyAdapter) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.chains = append(c.chains, a)
+	if c.phase == rxRlPass {
+		c.winner.conn.AppendToChains(a)
+	}
+}
+
+// RXOnRoute registers fn to run once the route is fixed (at once if it is): the
+// connection tracker refreshes its chains and remote destination then.
+func (c *rxRelayConn) RXOnRoute(fn func(C.Connection)) {
+	c.mu.Lock()
+	if c.phase != rxRlPass {
+		if !c.closed {
+			c.onRoute = append(c.onRoute, fn)
+		}
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Unlock()
+	fn(c)
+}
+
+// NeedHandshake is true until the route is fixed, so the tunnel writes the client's
+// first bytes at once (inside its dial step); after that it is the winner's.
+func (c *rxRelayConn) NeedHandshake() bool {
+	c.mu.Lock()
+	if c.phase != rxRlPass {
+		c.mu.Unlock()
+		return true
+	}
+	conn := c.winner.conn
+	c.mu.Unlock()
+	return N.NeedHandshake(conn)
+}
+
+// Upstream, ReaderReplaceable and WriterReplaceable let sing's copy unwrap the relay
+// once it only passes data through.
+func (c *rxRelayConn) Upstream() any                   { return c.current() }
+func (c *rxRelayConn) ReaderReplaceable() bool         { return c.passConn() != nil }
+func (c *rxRelayConn) WriterReplaceable() bool         { return c.passConn() != nil }
+func (c *rxRelayConn) ReaderPossiblyReplaceable() bool { return c.passConn() == nil }
+func (c *rxRelayConn) WriterPossiblyReplaceable() bool { return c.passConn() == nil }

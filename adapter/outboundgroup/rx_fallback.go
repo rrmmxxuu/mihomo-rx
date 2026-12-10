@@ -1,20 +1,405 @@
 package outboundgroup
 
-// mihomo-rx: log every change of the member a fallback group uses.
+// mihomo-rx: fallback groups.
+//
+// Always: log every change of the member a fallback group uses.
+//
+// rx8 (smartlite), off unless set; upstream cores ignore the keys:
+//
+//	failover: true        relay one connection across members, see rx_relay.go
+//	failover-timeout: ms  caps T0, the wait before the first member's other node is tried
+//	                      (only within 1.0-1.5 s, so the plan fits the 5 s dial limit)
+//	degrade: true         member states Unknown -> Good <-> Degraded, see rx_degrade.go
+//	good-delay: 1000      ms a regression probe must beat (2x: verification threshold)
+//	recover-interval: 15  s between regression rounds of a degraded member
+//	recover-checks: 5     consecutive passing rounds needed to return
+//	recover-hold: 120     s a degraded member stays out at least (300, then 600 s when it
+//	                      degrades again within 10 minutes of returning; reset after 30
+//	                      minutes without degrading)
+//
+// Selection without a pin (a pin is upstream behaviour, rx stays out): the first member
+// that is usable - Good, or Unknown and alive by its tests (with degrade; else alive),
+// not being verified, not avoided for the connection's target - in configured order.
+// With none, the member that last carried traffic, else the first member.
 
 import (
+	"context"
+	"fmt"
+	"sync"
 	"sync/atomic"
+	"time"
 
+	"github.com/metacubex/mihomo/adapter"
+	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 )
 
+const (
+	rxDefaultGoodDelay       = 1000 * time.Millisecond
+	rxDefaultRecoverInterval = 15 * time.Second
+	rxDefaultRecoverChecks   = 5
+	rxDefaultRecoverHold     = 120 * time.Second
+	rxT0Min                  = 1000 * time.Millisecond
+	rxT0Max                  = 1500 * time.Millisecond
+	rxSlotStep               = 1000 * time.Millisecond
+	rxPlanMax                = 4 // attempts of one connection
+	rxMemberProofWindow      = 60 * time.Second
+	rxMemberProofsMax        = 32 // per member, newest kept
+	rxReverifyQuiet          = 60 * time.Second
+	rxBackoffWindow          = 10 * time.Minute // degrading again this soon after a return backs off
+	rxBackoffReset           = 30 * time.Minute // without degrading, the backoff resets
+	rxRegressParallel        = 2
+	rxObserveEvery           = time.Second
+)
+
 type rxFallback struct {
 	last atomic.Value // string: name of the member last returned
+	st   *rxFb        // rx8 state, nil unless failover or degrade is set
 }
 
+// rxTiming is the relay schedule; tests shrink it.
+type rxTiming struct {
+	t0Min, t0Max time.Duration // T0 = clamp(2 x median delay of the first node, t0Min, t0Max)
+	step         time.Duration // later members start at T0+step, T0+2 step
+	deadline     time.Duration // dial + replay + first reply of the whole plan
+}
+
+type rxMemberState uint8
+
+const (
+	rxUnknown rxMemberState = iota
+	rxGood
+	rxDegraded
+)
+
+func (s rxMemberState) String() string {
+	switch s {
+	case rxGood:
+		return "good"
+	case rxDegraded:
+		return "degraded"
+	default:
+		return "unknown"
+	}
+}
+
+type rxProof struct {
+	target string
+	at     time.Time
+}
+
+// rxMember is the rx state of one member (by name; reset when the proxy object behind
+// the name changes, e.g. after a provider update).
+type rxMember struct {
+	p     C.Proxy
+	state rxMemberState
+
+	verifying bool // suspect: a verification runs, new connections start after it
+	verifyID  uint64
+	refutedAt time.Time // the last verification did not confirm: no new one for a while
+
+	degradedAt  time.Time
+	recoveredAt time.Time
+	level       int // backoff level of the hold
+	hold        time.Duration
+
+	regPath   string // the node the passing rounds were measured on
+	regPasses int
+	regDelays []uint16
+
+	lastSample time.Time // newest outer test sample seen
+	proofs     []rxProof // member proofs of the last minute
+}
+
+// rxFb is the rx8 state of one fallback group. It belongs to one configuration
+// generation: RXRetire (on reload) stops its work.
+type rxFb struct {
+	f                *Fallback
+	failover         bool
+	degrade          bool
+	timing           rxTiming
+	goodDelay        time.Duration
+	recoverInterval  time.Duration
+	recoverChecks    int
+	recoverHold      time.Duration
+	expected         utils.IntRanges[uint16] // probes: 204 unless the group says otherwise
+	probeTimeout     time.Duration
+	now              func() time.Time
+	probe            func(ctx context.Context, p C.Proxy, timeout time.Duration) (uint16, error)
+	newTicker        func(d time.Duration) (<-chan time.Time, func())
+	noScheduler      bool   // tests drive regression rounds themselves
+	verifyDone       func() // tests: called after each verification
+	regressParallel  int
+	reverifyQuiet    time.Duration
+	memberProofTTL   time.Duration
+	observeInterval  time.Duration
+	backoffWindow    time.Duration
+	backoffResetTime time.Duration
+
+	ctx    context.Context // cancelled by RXRetire
+	cancel context.CancelFunc
+	wg     sync.WaitGroup // verifications and the regression scheduler
+	sem    chan struct{}  // probes of the group running at once (verification and regression)
+
+	mu          sync.Mutex // guards the state below and, in rx mode, f.selected
+	gen         uint64     // bumped by pin changes and retirement
+	retired     bool
+	members     map[string]*rxMember
+	avoid       map[string]map[string]time.Time // target -> member name -> proven bad at
+	lastCarrier string
+	lastObserve time.Time
+	scheduling  bool
+	listening   map[*URLTest]struct{}
+	waiting     map[string]map[*rxAttempt]struct{} // member name -> attempts not answered yet
+}
+
+func newRXFb(f *Fallback, opt FallbackOption) *rxFb {
+	if !opt.Failover && !opt.Degrade {
+		return nil
+	}
+	ms := func(v int, def time.Duration) time.Duration {
+		if v <= 0 {
+			return def
+		}
+		return time.Duration(v) * time.Millisecond
+	}
+	sec := func(v int, def time.Duration) time.Duration {
+		if v <= 0 {
+			return def
+		}
+		return time.Duration(v) * time.Second
+	}
+	t0Max := rxT0Max
+	if opt.FailoverTimeout > 0 { // may only shorten T0: the plan must fit the dial limit
+		t0Max = ms(opt.FailoverTimeout, rxT0Max)
+		if t0Max < rxT0Min {
+			t0Max = rxT0Min
+		}
+		if t0Max > rxT0Max {
+			t0Max = rxT0Max
+		}
+	}
+	checks := opt.RecoverChecks
+	if checks <= 0 {
+		checks = rxDefaultRecoverChecks
+	}
+	if checks > 100 {
+		checks = 100
+	}
+	s := &rxFb{
+		f:                f,
+		failover:         opt.Failover,
+		degrade:          opt.Degrade,
+		timing:           rxTiming{t0Min: rxT0Min, t0Max: t0Max, step: rxSlotStep, deadline: C.DefaultTCPTimeout},
+		goodDelay:        ms(opt.GoodDelay, rxDefaultGoodDelay),
+		recoverInterval:  sec(opt.RecoverInterval, rxDefaultRecoverInterval),
+		recoverChecks:    checks,
+		recoverHold:      sec(opt.RecoverHold, rxDefaultRecoverHold),
+		now:              time.Now,
+		regressParallel:  rxRegressParallel,
+		reverifyQuiet:    rxReverifyQuiet,
+		memberProofTTL:   rxMemberProofWindow,
+		observeInterval:  rxObserveEvery,
+		backoffWindow:    rxBackoffWindow,
+		backoffResetTime: rxBackoffReset,
+		members:          map[string]*rxMember{},
+		avoid:            map[string]map[string]time.Time{},
+		listening:        map[*URLTest]struct{}{},
+		waiting:          map[string]map[*rxAttempt]struct{}{},
+	}
+	if st := f.expectedStatus; st == "" || st == "*" {
+		s.expected, _ = utils.NewUnsignedRanges[uint16]("204")
+	} else {
+		s.expected, _ = utils.NewUnsignedRanges[uint16](st)
+	}
+	// a probe slower than the verification threshold is bad anyway
+	s.probeTimeout = 2 * s.goodDelay
+	if tt := time.Duration(f.testTimeout) * time.Millisecond; tt > 0 && tt < s.probeTimeout {
+		s.probeTimeout = tt
+	}
+	s.probe = func(ctx context.Context, p C.Proxy, timeout time.Duration) (uint16, error) {
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return adapter.RXColdProbe(ctx, p, f.testUrl, s.expected)
+	}
+	s.newTicker = func(d time.Duration) (<-chan time.Time, func()) {
+		t := time.NewTicker(d)
+		return t.C, t.Stop
+	}
+	s.sem = make(chan struct{}, rxRegressParallel)
+	s.ctx, s.cancel = context.WithCancel(context.Background())
+	return s
+}
+
+// RXRetire implements C.RXRetirer: a reload replaced the group. Its scheduler and
+// probes stop, their results are dropped; established connections are kept.
+func (f *Fallback) RXRetire() {
+	s := f.rx.st
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.retired {
+		s.mu.Unlock()
+		return
+	}
+	s.retired = true
+	s.gen++
+	inner := make([]*URLTest, 0, len(s.listening))
+	for u := range s.listening {
+		inner = append(inner, u)
+	}
+	s.listening = map[*URLTest]struct{}{}
+	s.mu.Unlock()
+	s.cancel()
+	for _, u := range inner {
+		u.rxUnlisten(s)
+	}
+}
+
+// --- pin --------------------------------------------------------------------------
+
+func (f *Fallback) setSelected(name string) {
+	s := f.rx.st
+	if s == nil {
+		f.selected = name
+		return
+	}
+	s.mu.Lock()
+	if f.selected != name {
+		s.gen++ // in-flight automatic choices and their blame are void
+	}
+	f.selected = name
+	s.mu.Unlock()
+}
+
+func (f *Fallback) selectedName() string {
+	s := f.rx.st
+	if s == nil {
+		return f.selected
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return f.selected
+}
+
+// rxView is what selection needs of a member, read outside the lock.
+type rxView struct {
+	p     C.Proxy
+	alive bool
+}
+
+func (s *rxFb) views(proxies []C.Proxy) []rxView {
+	v := make([]rxView, len(proxies))
+	for i, p := range proxies {
+		v[i] = rxView{p: p, alive: p.AliveForTestUrl(s.f.testUrl)}
+	}
+	return v
+}
+
+// pinnedLocked applies upstream pin semantics: an alive pinned member is used; a pinned
+// member found dead loses its pin.
+func (s *rxFb) pinnedLocked(views []rxView) C.Proxy {
+	sel := s.f.selected
+	if sel == "" {
+		return nil
+	}
+	for _, v := range views {
+		if v.p.Name() == sel {
+			if v.alive {
+				return v.p
+			}
+			s.f.selected = "" // as upstream; a pin change
+			s.gen++
+			return nil
+		}
+	}
+	return nil
+}
+
+// memberLocked returns the state of p, new (Unknown) for a new member or a new object
+// behind a known name.
+func (s *rxFb) memberLocked(p C.Proxy) *rxMember {
+	m := s.members[p.Name()]
+	if m == nil || m.p != p {
+		m = &rxMember{p: p}
+		s.members[p.Name()] = m
+	}
+	return m
+}
+
+func (s *rxFb) peekLocked(p C.Proxy) *rxMember {
+	if m := s.members[p.Name()]; m != nil && m.p == p {
+		return m
+	}
+	return nil
+}
+
+func (s *rxFb) eligibleLocked(v rxView, target string, now time.Time) bool {
+	m := s.peekLocked(v.p)
+	if s.degrade {
+		state := rxUnknown
+		if m != nil {
+			state = m.state
+		}
+		switch state {
+		case rxDegraded:
+			return false
+		case rxUnknown:
+			if !v.alive {
+				return false
+			}
+		}
+		if m != nil && m.verifying {
+			return false
+		}
+	} else if !v.alive {
+		return false
+	}
+	return target == "" || !s.avoidedLocked(target, v.p.Name(), now)
+}
+
+func (s *rxFb) avoidedLocked(target, name string, now time.Time) bool {
+	at, ok := s.avoid[target][name]
+	return ok && now.Sub(at) <= rxTargetTTL
+}
+
+// orderLocked returns the members in the order a connection to target tries them: the
+// usable ones in configured order, then the rest (the last carrier first when none is
+// usable). usable is how many lead the list.
+func (s *rxFb) orderLocked(views []rxView, target string, now time.Time) (order []C.Proxy, usable int) {
+	order = make([]C.Proxy, 0, len(views))
+	var tail []C.Proxy
+	for _, v := range views {
+		if s.eligibleLocked(v, target, now) {
+			order = append(order, v.p)
+		} else {
+			tail = append(tail, v.p)
+		}
+	}
+	usable = len(order)
+	if usable == 0 && s.lastCarrier != "" {
+		for i, p := range tail {
+			if p.Name() == s.lastCarrier {
+				copy(tail[1:i+1], tail[:i])
+				tail[0] = p
+				break
+			}
+		}
+	}
+	return append(order, tail...), usable
+}
+
+// findAliveProxy is the member of the group as a whole (no particular destination). It
+// logs every change.
 func (f *Fallback) findAliveProxy(touch bool) C.Proxy {
-	p := f.findAliveProxyUpstream(touch)
+	var p C.Proxy
+	if s := f.rx.st; s != nil {
+		p = s.choose(touch)
+	} else {
+		p = f.findAliveProxyUpstream(touch)
+	}
 	name := p.Name()
 	if old, _ := f.rx.last.Swap(name).(string); old != name {
 		if old == "" {
@@ -26,24 +411,346 @@ func (f *Fallback) findAliveProxy(touch bool) C.Proxy {
 	return p
 }
 
+func (s *rxFb) choose(touch bool) C.Proxy {
+	proxies := s.f.GetProxies(touch)
+	s.observe(proxies)
+	views := s.views(proxies)
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p := s.pinnedLocked(views); p != nil {
+		return p
+	}
+	order, _ := s.orderLocked(views, "", now)
+	return order[0]
+}
+
 // rxFallbackReason says why the member before the new one was skipped.
 func rxFallbackReason(f *Fallback, old, name string) string {
+	s := f.rx.st
+	pinned := f.selectedName()
 	for _, p := range f.GetProxies(false) {
 		switch p.Name() {
 		case name:
-			if f.selected == name {
+			if pinned == name {
 				return "pinned"
+			}
+			if s != nil && s.degrade {
+				s.mu.Lock()
+				m := s.peekLocked(p)
+				recovered := m != nil && m.state == rxGood && !m.recoveredAt.IsZero() && s.now().Sub(m.recoveredAt) < time.Minute
+				s.mu.Unlock()
+				if recovered {
+					return name + " recovered"
+				}
 			}
 			return name + " is back or earlier in order"
 		case old:
+			if s != nil {
+				s.mu.Lock()
+				m := s.peekLocked(p)
+				var state rxMemberState
+				verifying := false
+				if m != nil {
+					state, verifying = m.state, m.verifying
+				}
+				s.mu.Unlock()
+				switch {
+				case s.degrade && state == rxDegraded:
+					return old + " degraded"
+				case verifying:
+					return old + " is being verified"
+				case s.degrade && state == rxGood:
+					return old + " is good but not chosen"
+				}
+			}
 			if !p.AliveForTestUrl(f.testUrl) {
 				return old + " failed its test"
 			}
-			if f.selected != "" && f.selected != old {
+			if pinned != "" && pinned != old {
 				return "pin changed"
 			}
 			return old + " is alive but not chosen"
 		}
 	}
 	return old + " is gone"
+}
+
+// rxCarried records the member that carried a connection: the selection's last resort,
+// and Unknown -> Good.
+func (f *Fallback) rxCarried(p C.Proxy) {
+	if s := f.rx.st; s != nil {
+		s.carried(p)
+	}
+}
+
+func (s *rxFb) carried(p C.Proxy) {
+	s.mu.Lock()
+	s.lastCarrier = p.Name()
+	if s.degrade {
+		if m := s.memberLocked(p); m.state == rxUnknown && !m.verifying {
+			m.state = rxGood
+		}
+	}
+	s.mu.Unlock()
+}
+
+// supportUDP: the group carries UDP when any member of the relay plan can.
+func (s *rxFb) supportUDP() bool {
+	for _, p := range s.f.GetProxies(false) {
+		if p.SupportUDP() {
+			return true
+		}
+	}
+	return false
+}
+
+// --- plan -------------------------------------------------------------------------
+
+// rxCand is one attempt of a relay plan: the node to dial and where it belongs.
+type rxCand struct {
+	member C.Proxy  // the fallback's member
+	leaf   C.Proxy  // what is dialed: a node of an expanded url-test member, else member
+	inner  *URLTest // the expanded url-test member, nil when member is dialed as a whole
+	url    string   // test URL of leaf's samples
+}
+
+func (c rxCand) String() string {
+	if c.inner != nil {
+		return c.member.Name() + "/" + c.leaf.Name()
+	}
+	return c.member.Name()
+}
+
+// relays reports whether rx may relay this connection: failover on, not a probe, not
+// one attempt of an outer plan (that dials its own choice once). A pin is checked by
+// plan.
+func (s *rxFb) relays(ctx context.Context) bool {
+	return s != nil && s.failover && !C.RXProbeFrom(ctx) && !C.RXCoordinatedFrom(ctx)
+}
+
+// plan builds the attempts of one connection to target (rxTargetKey of metadata). ok is
+// false under a pin.
+func (s *rxFb) plan(metadata *C.Metadata, target string, udp bool) (cands []rxCand, gen uint64, ok bool) {
+	proxies := s.f.GetProxies(true)
+	s.observe(proxies)
+	views := s.views(proxies)
+	now := s.now()
+	s.mu.Lock()
+	if s.pinnedLocked(views) != nil {
+		s.mu.Unlock()
+		return nil, 0, false
+	}
+	order, _ := s.orderLocked(views, target, now)
+	gen = s.gen
+	s.mu.Unlock()
+
+	if udp {
+		kept := order[:0:0]
+		for _, p := range order {
+			if p.SupportUDP() {
+				kept = append(kept, p)
+			}
+		}
+		order = kept
+	}
+	if len(order) > rxPlanMax {
+		order = order[:rxPlanMax]
+	}
+	per := make([][]rxCand, len(order))
+	for i, m := range order {
+		n := 1
+		if i == 0 || len(order) < rxPlanMax {
+			n = 2
+		}
+		per[i] = s.expand(m, metadata, n, udp)
+	}
+	cands = make([]rxCand, 0, rxPlanMax)
+	add := func(c rxCand) {
+		if len(cands) >= rxPlanMax {
+			return
+		}
+		for _, d := range cands {
+			if d.leaf == c.leaf || d.leaf.Name() == c.leaf.Name() {
+				return // one node is one path, whatever group it is in
+			}
+		}
+		cands = append(cands, c)
+	}
+	if len(per) > 0 {
+		for _, c := range per[0] {
+			add(c)
+		}
+	}
+	for i := 1; i < len(per); i++ {
+		if len(per[i]) > 0 {
+			add(per[i][0])
+		}
+	}
+	for i := 1; i < len(per); i++ {
+		if len(per[i]) > 1 {
+			add(per[i][1])
+		}
+	}
+	return cands, gen, true
+}
+
+// expand returns up to n attempts for member m.
+func (s *rxFb) expand(m C.Proxy, metadata *C.Metadata, n int, udp bool) []rxCand {
+	if u, ok := m.Adapter().(*URLTest); ok && u.rx != nil {
+		s.listenTo(u)
+		if u.rxExpandable() {
+			leaves := u.rxCandidates(metadata, n, udp)
+			out := make([]rxCand, 0, len(leaves))
+			for _, leaf := range leaves {
+				out = append(out, rxCand{member: m, leaf: leaf, inner: u, url: u.testUrl})
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+	}
+	return []rxCand{{member: m, leaf: m, url: s.f.testUrl}}
+}
+
+// listenTo subscribes to group-wide notices of an inner rx url-test.
+func (s *rxFb) listenTo(u *URLTest) {
+	s.mu.Lock()
+	_, done := s.listening[u]
+	if !done && !s.retired {
+		s.listening[u] = struct{}{}
+	}
+	s.mu.Unlock()
+	if !done {
+		u.rxListen(s)
+	}
+}
+
+// budget is an attempt's own reply budget: 2 x the median delay of its node, within
+// [t0Min, t0Max]; t0Max without samples.
+func (s *rxFb) budget(c rxCand) time.Duration {
+	hist := rxHistoryFor(c.leaf, c.url)
+	if len(hist) > rxMaxScoreWindow {
+		hist = hist[len(hist)-rxMaxScoreWindow:]
+	}
+	delays := make([]int64, 0, len(hist))
+	for _, h := range hist {
+		if h.Delay != 0 {
+			delays = append(delays, int64(h.Delay))
+		}
+	}
+	if len(delays) == 0 {
+		return s.timing.t0Max
+	}
+	t := 2 * time.Duration(rxMedian(delays)) * time.Millisecond
+	if t < s.timing.t0Min {
+		t = s.timing.t0Min
+	}
+	if t > s.timing.t0Max {
+		t = s.timing.t0Max
+	}
+	return t
+}
+
+// rxHistoryFor reads one URL's samples without copying every URL's history.
+func rxHistoryFor(p C.Proxy, url string) []C.DelayHistory {
+	if h, ok := p.(interface {
+		DelayHistoryForTestUrl(url string) []C.DelayHistory
+	}); ok {
+		return h.DelayHistoryForTestUrl(url)
+	}
+	return rxHistory(p, url)
+}
+
+// --- dial entry points --------------------------------------------------------------
+
+// rxDial runs the relay for a TCP connection; ok is false when rx stays out (no
+// failover, a probe, an outer attempt, a pin, no member).
+func (f *Fallback) rxDial(ctx context.Context, metadata *C.Metadata) (C.Conn, error, bool) {
+	s := f.rx.st
+	if !s.relays(ctx) {
+		return nil, nil, false
+	}
+	target := rxTargetKey(metadata) // as rx7's wrapper: per-target blame and avoidance
+	cands, gen, ok := s.plan(metadata, target, false)
+	if !ok || len(cands) == 0 {
+		return nil, nil, false
+	}
+	c, err := s.dialRelay(ctx, metadata, cands, target, gen)
+	return c, err, true
+}
+
+// rxListen relays a UDP listen sequentially: the next attempt only after a failure.
+// Every attempt starts from the caller's metadata as it came, and the winner's changes
+// (a resolved address) stay in it for the NAT mapping. A working listen proves nothing
+// about the others: no blame.
+func (f *Fallback) rxListen(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error, bool) {
+	s := f.rx.st
+	if !s.relays(ctx) {
+		return nil, nil, false
+	}
+	cands, _, ok := s.plan(metadata, rxTargetKey(metadata), true)
+	if !ok || len(cands) == 0 {
+		return nil, nil, false
+	}
+	orig := *metadata
+	actx := C.WithRXCoordinated(ctx)
+	var firstErr error
+	for i, c := range cands {
+		if ctx.Err() != nil {
+			break
+		}
+		*metadata = orig
+		pc, err := c.leaf.ListenPacketContext(actx, metadata)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			s.dialFailed(c, i, err)
+			continue
+		}
+		if c.inner != nil {
+			pc.AppendToChains(c.inner)
+		}
+		pc.AppendToChains(f)
+		if i > 0 {
+			log.Infoln("[rx] %s: %s udp dial failed (%v) (%s), retried via %s: ok",
+				f.Name(), cands[0], firstErr, metadata.RemoteAddress(), c)
+		}
+		s.carried(c.member)
+		return pc, nil, true
+	}
+	*metadata = orig
+	if err := ctx.Err(); err != nil {
+		return nil, err, true
+	}
+	log.Infoln("[rx] %s: udp %s: all %d attempts failed (%v): destination problem, no penalty",
+		f.Name(), metadata.RemoteAddress(), len(cands), firstErr)
+	return nil, fmt.Errorf("%w: %w", C.ErrRXPlanExhausted, firstErr), true
+}
+
+// dialFailed keeps upstream's dial-failure health checks (a trigger only): of the group
+// for its first member, of an expanded url-test for its node. Only for real failures,
+// never for attempts the relay cancelled.
+func (s *rxFb) dialFailed(c rxCand, idx int, err error) {
+	if c.inner != nil {
+		c.inner.onDialFailed(c.leaf.Type(), err, c.inner.healthCheck)
+	}
+	if idx == 0 {
+		s.f.onDialFailed(c.member.Type(), err, s.f.healthCheck)
+	}
+}
+
+// rxOnDialSuccess is onDialSuccess for the relay, whose commits run on many goroutines
+// at once: upstream writes failedTimes without its lock. Here the write takes the lock
+// onDialFailed holds, and is skipped while that lock is busy (a failure being counted
+// or a health check under way) rather than waiting for it on a client's goroutine.
+func (gb *GroupBase) rxOnDialSuccess() {
+	if !gb.failedTestMux.TryLock() {
+		return
+	}
+	defer gb.failedTestMux.Unlock()
+	if !gb.failedTesting.Load() {
+		gb.failedTimes = 0
+	}
 }

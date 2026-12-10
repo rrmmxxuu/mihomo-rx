@@ -1,0 +1,666 @@
+package outboundgroup
+
+// mihomo-rx (rx8): member states of a fallback group with degrade: true.
+//
+// Nothing degrades a member by itself: every cue only starts a verification.
+//
+// Cues: member proofs of the relay for 2 services (registrable domains) or 3 targets
+// counting IP prefixes within a minute; group-wide notices of an inner rx url-test
+// (cascade guard, a completed test round with every member failing, a recheck failing
+// twice); the group's own regular test of the member failing or taking more than
+// 2 x good-delay (which also covers upstream's dial-failure health checks).
+//
+// Verification: one at a time per member; while it runs the member is "suspect" and
+// new connections start at the next member. Its nodes are fixed for the round (the
+// url-test member's choice and other node, else the member's one path) and measured
+// once each, cold; bad = failed, timed out, wrong status or over 2 x good-delay. All
+// bad (2/2, or 1/1 for one path) and a later member passing as control (the member
+// that just rescued a connection first, then the later ones one by one) degrades the
+// member. Anything else - a node passing, no control passing, the round outdated -
+// changes nothing, and the same member is not verified again for a minute.
+//
+// Regression: every recover-interval each degraded member (front members first, at most
+// two probes of the group at a time) is measured on the node its next connection would
+// use; a change of that node restarts the count. It returns (Good) once recover-hold
+// has passed and recover-checks rounds in a row passed (success, the right status,
+// within good-delay); a failed round or a new cue resets the count, not the hold. On
+// return the url-test member makes that node its next choice. The ticker exists only
+// while a member is degraded and stops with the configuration (RXRetire).
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/log"
+)
+
+// --- waiting registry -------------------------------------------------------------
+
+func (s *rxFb) addWaiting(name string, a *rxAttempt) {
+	s.mu.Lock()
+	set := s.waiting[name]
+	if set == nil {
+		set = map[*rxAttempt]struct{}{}
+		s.waiting[name] = set
+	}
+	set[a] = struct{}{}
+	s.mu.Unlock()
+}
+
+func (s *rxFb) removeWaiting(name string, a *rxAttempt) {
+	s.mu.Lock()
+	if set := s.waiting[name]; set != nil {
+		delete(set, a)
+		if len(set) == 0 {
+			delete(s.waiting, name)
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *rxFb) genIs(gen uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gen == gen && !s.retired
+}
+
+// --- bounded maps -----------------------------------------------------------------
+
+// markAvoidLocked records that member name failed for target; the store holds at most
+// rxMaxTargets targets, the stalest evicted.
+func (s *rxFb) markAvoidLocked(target, name string, now time.Time) {
+	members := s.avoid[target]
+	if members == nil {
+		if len(s.avoid) >= rxMaxTargets {
+			s.pruneAvoidLocked(now, nil)
+		}
+		if len(s.avoid) >= rxMaxTargets {
+			var oldest string
+			var oldestAt time.Time
+			for t, m := range s.avoid {
+				newest := time.Time{}
+				for _, at := range m {
+					if at.After(newest) {
+						newest = at
+					}
+				}
+				if oldest == "" || newest.Before(oldestAt) {
+					oldest, oldestAt = t, newest
+				}
+			}
+			delete(s.avoid, oldest)
+		}
+		members = map[string]time.Time{}
+		s.avoid[target] = members
+	}
+	members[name] = now
+}
+
+// pruneAvoidLocked drops expired entries and, when names is set, entries of members
+// that are gone.
+func (s *rxFb) pruneAvoidLocked(now time.Time, names map[string]struct{}) {
+	for t, m := range s.avoid {
+		for name, at := range m {
+			_, member := names[name]
+			if now.Sub(at) > rxTargetTTL || (names != nil && !member) {
+				delete(m, name)
+			}
+		}
+		if len(m) == 0 {
+			delete(s.avoid, t)
+		}
+	}
+}
+
+// --- cues ---------------------------------------------------------------------------
+
+// observe looks at the newest regular test sample of every member, at most once per
+// observeInterval: a failure or a slow test is a cue; a passing one makes an Unknown
+// member Good. It also prunes state of members that are gone.
+func (s *rxFb) observe(proxies []C.Proxy) {
+	now := s.now()
+	s.mu.Lock()
+	if now.Sub(s.lastObserve) < s.observeInterval || s.retired {
+		s.mu.Unlock()
+		return
+	}
+	s.lastObserve = now
+	names := make(map[string]struct{}, len(proxies))
+	for _, p := range proxies {
+		names[p.Name()] = struct{}{}
+	}
+	for name, m := range s.members {
+		if _, ok := names[name]; !ok {
+			delete(s.members, name)
+			continue
+		}
+		m.proofs = rxPruneProofs(m.proofs, now, s.memberProofTTL)
+	}
+	s.pruneAvoidLocked(now, names)
+	degrade := s.degrade
+	s.mu.Unlock()
+	if !degrade {
+		return
+	}
+
+	type cue struct {
+		p   C.Proxy
+		why string
+	}
+	var cues []cue
+	threshold := uint16(min64(int64(2*s.goodDelay/time.Millisecond), 0xffff))
+	for _, p := range proxies {
+		hist := rxHistoryFor(p, s.f.testUrl)
+		if len(hist) == 0 {
+			continue
+		}
+		last := hist[len(hist)-1]
+		s.mu.Lock()
+		m := s.memberLocked(p)
+		fresh := last.Time.After(m.lastSample)
+		if fresh {
+			m.lastSample = last.Time
+			switch {
+			case last.Delay == 0:
+				cues = append(cues, cue{p, "its test failed"})
+			case last.Delay > threshold:
+				cues = append(cues, cue{p, fmt.Sprintf("its test took %d ms", last.Delay)})
+			case m.state == rxUnknown && !m.verifying:
+				m.state = rxGood
+			}
+		}
+		s.mu.Unlock()
+	}
+	for _, c := range cues {
+		s.cue(c.p, c.why, nil)
+	}
+}
+
+func min64(a, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func rxPruneProofs(proofs []rxProof, now time.Time, ttl time.Duration) []rxProof {
+	i := 0
+	for i < len(proofs) && now.Sub(proofs[i].at) > ttl {
+		i++
+	}
+	if i == 0 {
+		return proofs
+	}
+	if i == len(proofs) {
+		return nil
+	}
+	return append([]rxProof(nil), proofs[i:]...)
+}
+
+// memberProof: the relay proved member m bad for one connection to target (a later
+// member answered). m is avoided for that target for 10 minutes; proofs for several
+// services within a minute are a cue for verification.
+func (s *rxFb) memberProof(m C.Proxy, target string, rescuer C.Proxy) {
+	now := s.now()
+	s.mu.Lock()
+	if s.retired {
+		s.mu.Unlock()
+		return
+	}
+	s.markAvoidLocked(target, m.Name(), now)
+	ms := s.memberLocked(m)
+	ms.proofs = rxPruneProofs(ms.proofs, now, s.memberProofTTL)
+	ms.proofs = append(ms.proofs, rxProof{target: target, at: now})
+	if len(ms.proofs) > rxMemberProofsMax {
+		ms.proofs = append([]rxProof(nil), ms.proofs[len(ms.proofs)-rxMemberProofsMax:]...)
+	}
+	domains, ips := 0, 0
+	seen := map[string]struct{}{}
+	for _, p := range ms.proofs {
+		if _, ok := seen[p.target]; ok {
+			continue
+		}
+		seen[p.target] = struct{}{}
+		if rxIsPrefixKey(p.target) {
+			ips++
+		} else {
+			domains++
+		}
+	}
+	degrade := s.degrade
+	s.mu.Unlock()
+	log.Infoln("[rx] %s: %s failed for %s, avoiding it for that target", s.f.Name(), m.Name(), target)
+	if degrade && (domains >= rxEscalateTargets || domains+ips >= rxEscalateIPTargets) {
+		s.cue(m, fmt.Sprintf("failed for %d targets", domains+ips), rescuer)
+	}
+}
+
+// rxInnerCue implements rxCueListener: group-wide trouble of an inner url-test member.
+func (s *rxFb) rxInnerCue(u *URLTest, cue string) {
+	for _, p := range s.f.GetProxies(false) {
+		if p.Adapter() == u {
+			s.cue(p, cue, nil)
+			return
+		}
+	}
+}
+
+// cue starts a verification of m unless one runs, one did not confirm a minute ago, m
+// is degraded (then the cue resets its regression count) or a pin is set.
+func (s *rxFb) cue(m C.Proxy, why string, rescuer C.Proxy) {
+	if !s.degrade {
+		return
+	}
+	now := s.now()
+	s.mu.Lock()
+	if s.retired || s.f.selected != "" {
+		s.mu.Unlock()
+		return
+	}
+	ms := s.memberLocked(m)
+	if ms.state == rxDegraded {
+		if ms.regPasses > 0 {
+			log.Debugln("[rx] %s: %s %s: regression count reset", s.f.Name(), m.Name(), why)
+		}
+		ms.regPasses, ms.regDelays = 0, nil
+		s.mu.Unlock()
+		return
+	}
+	if ms.verifying || (!ms.refutedAt.IsZero() && now.Sub(ms.refutedAt) < s.reverifyQuiet) {
+		s.mu.Unlock()
+		return
+	}
+	ms.verifying = true
+	ms.verifyID++
+	id, gen := ms.verifyID, s.gen
+	s.wg.Add(1)
+	s.mu.Unlock()
+	log.Debugln("[rx] %s: %s %s: verifying", s.f.Name(), m.Name(), why)
+	go s.verify(m, id, gen, why, rescuer)
+}
+
+// --- probes -------------------------------------------------------------------------
+
+// rxPath is a node to measure for a member.
+type rxPath struct {
+	leaf  C.Proxy
+	inner *URLTest // the url-test member it belongs to, nil when member == leaf or unwrapped
+}
+
+// paths returns up to n paths of member m: an rx url-test's choice and other node, else
+// the node m's own choice leads to.
+func (s *rxFb) paths(m C.Proxy, n int) []rxPath {
+	if u, ok := m.Adapter().(*URLTest); ok && u.rxExpandable() {
+		leaves := u.rxCandidates(nil, n, false)
+		out := make([]rxPath, 0, len(leaves))
+		for _, l := range leaves {
+			out = append(out, rxPath{leaf: l, inner: u})
+		}
+		return out
+	}
+	return []rxPath{{leaf: rxUnwrapLeaf(m)}}
+}
+
+// firstPath is the node member m's next connection would use.
+func (s *rxFb) firstPath(m C.Proxy) rxPath {
+	if u, ok := m.Adapter().(*URLTest); ok && u.rxExpandable() {
+		return rxPath{leaf: u.rxFirstLeaf(), inner: u}
+	}
+	return rxPath{leaf: rxUnwrapLeaf(m)}
+}
+
+// stillOn reports whether a path is still the one m uses: a probe result for a path
+// that changed meanwhile is undecidable.
+func (s *rxFb) stillOn(m C.Proxy, p rxPath, first bool) bool {
+	if p.inner != nil {
+		if first {
+			return p.inner.rxFirstLeaf() == p.leaf
+		}
+		return rxIsMember(p.leaf, p.inner.GetProxies(false))
+	}
+	return rxUnwrapLeaf(m) == p.leaf
+}
+
+// rxUnwrapLeaf follows a group's choice down to a node (Select, url-test, fallback...).
+func rxUnwrapLeaf(p C.Proxy) C.Proxy {
+	for i := 0; i < 8; i++ {
+		if _, isGroup := p.Adapter().(ProxyGroup); !isGroup {
+			return p
+		}
+		next := p.Unwrap(nil, false)
+		if next == nil || next == p {
+			return p
+		}
+		p = next
+	}
+	return p
+}
+
+// measure is one cold probe of a node, limited by the group's probe concurrency.
+func (s *rxFb) measure(leaf C.Proxy) (uint16, error) {
+	select {
+	case s.sem <- struct{}{}:
+	case <-s.ctx.Done():
+		return 0, s.ctx.Err()
+	}
+	defer func() { <-s.sem }()
+	return s.probe(s.ctx, leaf, s.probeTimeout)
+}
+
+type rxMeasured struct {
+	path  rxPath
+	delay uint16
+	err   error
+}
+
+func (r rxMeasured) within(limit time.Duration) bool {
+	return r.err == nil && r.delay != 0 && time.Duration(r.delay)*time.Millisecond <= limit
+}
+
+func (r rxMeasured) String() string {
+	if r.err != nil {
+		return "failed"
+	}
+	return fmt.Sprintf("%d ms", r.delay)
+}
+
+// --- verification -------------------------------------------------------------------
+
+func (s *rxFb) verify(m C.Proxy, id, gen uint64, why string, rescuer C.Proxy) {
+	defer s.wg.Done()
+	if s.verifyDone != nil {
+		defer s.verifyDone()
+	}
+	limit := 2 * s.goodDelay
+	paths := s.paths(m, 2)
+	results := make([]rxMeasured, len(paths))
+	var wg sync.WaitGroup
+	for i, p := range paths {
+		i, p := i, p
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d, err := s.measure(p.leaf)
+			results[i] = rxMeasured{path: p, delay: d, err: err}
+		}()
+	}
+	wg.Wait()
+	bad, decidable := 0, len(paths) > 0
+	for _, r := range results {
+		if !s.stillOn(m, r.path, false) {
+			decidable = false
+		}
+		if !r.within(limit) {
+			bad++
+		}
+	}
+	confirmed := decidable && bad == len(paths) && s.ctx.Err() == nil
+
+	var control C.Proxy
+	var controlRes rxMeasured
+	if confirmed {
+		control, controlRes = s.findControl(m, rescuer, limit)
+	}
+
+	now := s.now()
+	s.mu.Lock()
+	ms := s.peekLocked(m)
+	if ms == nil || ms.verifyID != id {
+		s.mu.Unlock()
+		return
+	}
+	ms.verifying = false
+	if s.gen != gen || s.retired || s.ctx.Err() != nil || !confirmed || control == nil {
+		ms.refutedAt = now
+		if decidable && bad < len(paths) && s.gen == gen && ms.state == rxUnknown {
+			ms.state = rxGood
+		}
+		s.mu.Unlock()
+		switch {
+		case !decidable:
+			log.Debugln("[rx] %s: %s %s, verification undecidable", s.f.Name(), m.Name(), why)
+		case confirmed && control == nil:
+			log.Infoln("[rx] %s: %s %s, verified %d/%d failed but no later member passed: widespread problem, no penalty",
+				s.f.Name(), m.Name(), why, bad, len(paths))
+		default:
+			log.Debugln("[rx] %s: %s %s, not confirmed (%d/%d failed)", s.f.Name(), m.Name(), why, bad, len(paths))
+		}
+		return
+	}
+	s.degradeLocked(ms, now)
+	waiting := make([]*rxAttempt, 0, len(s.waiting[m.Name()]))
+	for a := range s.waiting[m.Name()] {
+		waiting = append(waiting, a)
+	}
+	startSched := s.needSchedulerLocked()
+	hold := ms.hold
+	s.mu.Unlock()
+
+	for _, a := range waiting {
+		a.provenBad()
+	}
+	parts := make([]string, len(results))
+	for i, r := range results {
+		parts[i] = r.String()
+	}
+	log.Infoln("[rx] %s: %s degraded (%s, verified: %d/%d failed [%s], control %s %s), back in %ds at the earliest",
+		s.f.Name(), m.Name(), why, bad, len(paths), strings.Join(parts, ", "), control.Name(), controlRes, int(hold.Seconds()))
+	if startSched {
+		go s.schedule()
+	}
+}
+
+// findControl measures later members, the rescuer first, one at a time, until one
+// passes within limit.
+func (s *rxFb) findControl(m, rescuer C.Proxy, limit time.Duration) (C.Proxy, rxMeasured) {
+	proxies := s.f.GetProxies(false)
+	pos := -1
+	for i, p := range proxies {
+		if p == m {
+			pos = i
+			break
+		}
+	}
+	if pos < 0 {
+		return nil, rxMeasured{}
+	}
+	later := proxies[pos+1:]
+	order := make([]C.Proxy, 0, len(later))
+	if rescuer != nil && rxIsMember(rescuer, later) {
+		order = append(order, rescuer)
+	}
+	for _, p := range later {
+		if p != rescuer {
+			order = append(order, p)
+		}
+	}
+	for _, p := range order {
+		if s.ctx.Err() != nil {
+			break
+		}
+		path := s.firstPath(p)
+		d, err := s.measure(path.leaf)
+		r := rxMeasured{path: path, delay: d, err: err}
+		if r.within(limit) {
+			return p, r
+		}
+	}
+	return nil, rxMeasured{}
+}
+
+// degradeLocked sets ms Degraded and its hold: recover-hold, 2.5x when it degrades again
+// within 10 minutes of returning, 5x after that; reset after 30 minutes back.
+func (s *rxFb) degradeLocked(ms *rxMember, now time.Time) {
+	switch {
+	case ms.recoveredAt.IsZero() || now.Sub(ms.recoveredAt) >= s.backoffResetTime:
+		ms.level = 0
+	case now.Sub(ms.recoveredAt) <= s.backoffWindow:
+		if ms.level < 2 {
+			ms.level++
+		}
+	}
+	ms.hold = s.recoverHold * []time.Duration{2, 5, 10}[ms.level] / 2
+	ms.state = rxDegraded
+	ms.degradedAt = now
+	ms.regPath, ms.regPasses, ms.regDelays = "", 0, nil
+}
+
+// --- regression -----------------------------------------------------------------------
+
+// needSchedulerLocked reports whether the caller must start the regression scheduler.
+func (s *rxFb) needSchedulerLocked() bool {
+	if s.scheduling || s.noScheduler || s.retired {
+		return false
+	}
+	s.scheduling = true
+	s.wg.Add(1)
+	return true
+}
+
+// schedule runs regression rounds while a member is degraded.
+func (s *rxFb) schedule() {
+	defer s.wg.Done()
+	tick, stop := s.newTicker(s.recoverInterval)
+	defer stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			s.mu.Lock()
+			s.scheduling = false
+			s.mu.Unlock()
+			return
+		case <-tick:
+		}
+		if !s.regressRound() {
+			s.mu.Lock()
+			if !s.anyDegradedLocked() {
+				s.scheduling = false
+				s.mu.Unlock()
+				return
+			}
+			s.mu.Unlock()
+		}
+	}
+}
+
+func (s *rxFb) anyDegradedLocked() bool {
+	for _, m := range s.members {
+		if m.state == rxDegraded {
+			return true
+		}
+	}
+	return false
+}
+
+// regressRound measures every degraded member once; it reports whether any member is
+// still degraded.
+func (s *rxFb) regressRound() bool {
+	proxies := s.f.GetProxies(false)
+	s.mu.Lock()
+	if s.retired {
+		s.mu.Unlock()
+		return false
+	}
+	if s.f.selected != "" { // a pin: upstream behaviour, regression waits
+		s.mu.Unlock()
+		return true
+	}
+	var degraded []C.Proxy
+	for _, p := range proxies {
+		if m := s.peekLocked(p); m != nil && m.state == rxDegraded {
+			degraded = append(degraded, p)
+		}
+	}
+	gen := s.gen
+	s.mu.Unlock()
+	if len(degraded) == 0 {
+		return false
+	}
+
+	var wg sync.WaitGroup
+	for _, p := range degraded { // front members first; measure() limits the concurrency
+		if s.ctx.Err() != nil {
+			break
+		}
+		p := p
+		path := s.firstPath(p)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d, err := s.measure(path.leaf)
+			s.regressResult(p, path, rxMeasured{path: path, delay: d, err: err}, gen, proxies)
+		}()
+	}
+	wg.Wait()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.anyDegradedLocked()
+}
+
+func (s *rxFb) regressResult(p C.Proxy, path rxPath, r rxMeasured, gen uint64, proxies []C.Proxy) {
+	if s.ctx.Err() != nil || !s.stillOn(p, path, true) {
+		return // undecidable: stopped, or the member's choice changed meanwhile
+	}
+	now := s.now()
+	s.mu.Lock()
+	ms := s.peekLocked(p)
+	if ms == nil || ms.state != rxDegraded || s.gen != gen || s.retired {
+		s.mu.Unlock()
+		return
+	}
+	if ms.regPath != path.leaf.Name() {
+		ms.regPath, ms.regPasses, ms.regDelays = path.leaf.Name(), 0, nil
+	}
+	if !r.within(s.goodDelay) {
+		ms.regPasses, ms.regDelays = 0, nil
+		s.mu.Unlock()
+		return
+	}
+	ms.regPasses++
+	ms.regDelays = append(ms.regDelays, r.delay)
+	if len(ms.regDelays) > s.recoverChecks {
+		ms.regDelays = ms.regDelays[len(ms.regDelays)-s.recoverChecks:]
+	}
+	if ms.regPasses < s.recoverChecks || now.Sub(ms.degradedAt) < ms.hold {
+		s.mu.Unlock()
+		return
+	}
+	ms.state = rxGood
+	ms.recoveredAt = now
+	rounds, delays := ms.regPasses, append([]uint16(nil), ms.regDelays...)
+	ms.regPath, ms.regPasses, ms.regDelays = "", 0, nil
+	from := s.lastCarrier
+	s.mu.Unlock()
+
+	if path.inner != nil {
+		path.inner.rxCommitLeaf(path.leaf)
+	}
+	parts := make([]string, len(delays))
+	for i, d := range delays {
+		parts[i] = fmt.Sprint(d)
+	}
+	tail := ", eligible again"
+	if from != "" && from != p.Name() && rxBefore(proxies, p.Name(), from) {
+		tail = ", back from " + from
+	}
+	log.Infoln("[rx] %s: %s recovered (%d rounds, %s ms on %s)%s",
+		s.f.Name(), p.Name(), rounds, strings.Join(parts, "/"), path.leaf.Name(), tail)
+}
+
+// rxBefore reports whether member a comes before member b.
+func rxBefore(proxies []C.Proxy, a, b string) bool {
+	for _, p := range proxies {
+		switch p.Name() {
+		case a:
+			return true
+		case b:
+			return false
+		}
+	}
+	return false
+}
+
+var _ rxCueListener = (*rxFb)(nil)

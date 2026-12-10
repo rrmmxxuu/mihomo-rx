@@ -13,7 +13,16 @@ import (
 	P "github.com/metacubex/mihomo/constant/provider"
 )
 
-type FallbackOption struct{}
+type FallbackOption struct {
+	// mihomo-rx (rx8), see rx_fallback.go; upstream cores ignore these keys
+	Failover        bool `group:"failover,omitempty"`
+	FailoverTimeout int  `group:"failover-timeout,omitempty"`
+	Degrade         bool `group:"degrade,omitempty"`
+	GoodDelay       int  `group:"good-delay,omitempty"`
+	RecoverInterval int  `group:"recover-interval,omitempty"`
+	RecoverChecks   int  `group:"recover-checks,omitempty"`
+	RecoverHold     int  `group:"recover-hold,omitempty"`
+}
 
 type Fallback struct {
 	*GroupBase
@@ -31,10 +40,14 @@ func (f *Fallback) Now() string {
 
 // DialContext implements C.ProxyAdapter
 func (f *Fallback) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
+	if c, err, ok := f.rxDial(ctx, metadata); ok { // mihomo-rx: relay across members
+		return c, err
+	}
 	proxy := f.findAliveProxy(true)
 	c, err := proxy.DialContext(ctx, metadata)
 	if err == nil {
 		c.AppendToChains(f)
+		f.rxCarried(proxy) // mihomo-rx
 	} else {
 		f.onDialFailed(proxy.Type(), err, f.healthCheck)
 	}
@@ -54,10 +67,14 @@ func (f *Fallback) DialContext(ctx context.Context, metadata *C.Metadata) (C.Con
 
 // ListenPacketContext implements C.ProxyAdapter
 func (f *Fallback) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
+	if pc, err, ok := f.rxListen(ctx, metadata); ok { // mihomo-rx: sequential relay
+		return pc, err
+	}
 	proxy := f.findAliveProxy(true)
 	pc, err := proxy.ListenPacketContext(ctx, metadata)
 	if err == nil {
 		pc.AppendToChains(f)
+		f.rxCarried(proxy) // mihomo-rx
 	}
 
 	return pc, err
@@ -67,6 +84,9 @@ func (f *Fallback) ListenPacketContext(ctx context.Context, metadata *C.Metadata
 func (f *Fallback) SupportUDP() bool {
 	if f.disableUDP {
 		return false
+	}
+	if s := f.rx.st; s != nil && s.failover { // mihomo-rx: any member of the relay plan
+		return s.supportUDP()
 	}
 
 	proxy := f.findAliveProxy(false)
@@ -90,7 +110,7 @@ func (f *Fallback) MarshalJSON() ([]byte, error) {
 		"all":            all,
 		"testUrl":        f.testUrl,
 		"expectedStatus": f.expectedStatus,
-		"fixed":          f.selected,
+		"fixed":          f.selectedName(), // mihomo-rx: f.selected, read under the rx lock
 		"hidden":         f.Hidden(),
 		"icon":           f.Icon(),
 		"emptyFallback":  f.EmptyFallback().Name(),
@@ -137,7 +157,7 @@ func (f *Fallback) Set(name string) error {
 		return errors.New("proxy not exist")
 	}
 
-	f.selected = name
+	f.setSelected(name) // mihomo-rx: serialised with rx selection
 	if !p.AliveForTestUrl(f.testUrl) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(5000))
 		defer cancel()
@@ -149,7 +169,7 @@ func (f *Fallback) Set(name string) error {
 }
 
 func (f *Fallback) ForceSet(name string) {
-	f.selected = name
+	f.setSelected(name) // mihomo-rx
 }
 
 func (f *Fallback) Providers() []P.ProxyProvider {
@@ -161,7 +181,7 @@ func (f *Fallback) Proxies() []C.Proxy {
 }
 
 func NewFallback(option GroupCommonOption, fallbackOption FallbackOption, emptyFallback C.Proxy, providers []P.ProxyProvider) (*Fallback, error) {
-	return &Fallback{
+	f := &Fallback{
 		GroupBase: NewGroupBase(GroupBaseOption{
 			Name:           option.Name,
 			Type:           C.Fallback,
@@ -178,5 +198,7 @@ func NewFallback(option GroupCommonOption, fallbackOption FallbackOption, emptyF
 		disableUDP:     option.DisableUDP,
 		testUrl:        option.URL,
 		expectedStatus: option.ExpectedStatus,
-	}, nil
+	}
+	f.rx.st = newRXFb(f, fallbackOption) // mihomo-rx, nil unless failover or degrade is set
+	return f, nil
 }

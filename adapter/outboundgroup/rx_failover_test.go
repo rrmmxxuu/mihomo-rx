@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/outbound"
+	"github.com/metacubex/mihomo/common/buf"
 	N "github.com/metacubex/mihomo/common/net"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
@@ -854,6 +855,60 @@ func TestRXFailoverDropsStaleBytes(t *testing.T) {
 	close(release) // a's late bytes arrive now, before b's echo
 	assert.Equal(t, rxHello, <-got)
 	rxBlamedForTarget(t, g, a, rxMetaTarget)
+}
+
+// headroomConn needs 2 bytes of front headroom, as vision does, and panics without it.
+type headroomConn struct{ net.Conn }
+
+func (c *headroomConn) FrontHeadroom() int { return 2 }
+
+func (c *headroomConn) ReadBuffer(b *buf.Buffer) error {
+	n, err := c.Read(b.FreeBytes())
+	b.Truncate(n)
+	return err
+}
+
+func (c *headroomConn) WriteBuffer(b *buf.Buffer) error {
+	defer b.Release()
+	b.ExtendHeader(2) // panics: buffer overflow when the caller left no room
+	_, err := c.Write(b.Bytes()[2:])
+	return err
+}
+
+// Production panic 2026-12-10: the copy loop sized its buffers for the first member
+// (no headroom); after a switch to a member needing headroom, WriteBuffer overflowed.
+func TestRXFailoverWriteBufferHeadroomAfterSwitch(t *testing.T) {
+	a := rxFoNodeOf("a", rxDialTo(rxServe(t, rxBlackhole)), 100)
+	echo := rxDialTo(rxServe(t, rxEchoAfter(0)))
+	b := rxFoNodeOf("b", func(ctx context.Context, k int32) (net.Conn, error) {
+		nc, err := echo(ctx, k)
+		if err != nil {
+			return nil, err
+		}
+		return &headroomConn{Conn: nc}, nil
+	}, 200)
+	g := rxFoGroup(t, rxFoOpt, a, b)
+	c, err := g.DialContext(context.Background(), rxMeta(t))
+	require.NoError(t, err)
+	defer c.Close()
+	fc := c.(*rxFailoverConn)
+	_, err = c.Write(rxHello)
+	require.NoError(t, err)
+	got := make([]byte, len(rxHello))
+	require.NoError(t, c.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, err = io.ReadFull(c, got)
+	require.NoError(t, err)
+	require.Equal(t, rxHello, got)
+	require.NotNil(t, fc.passConn(), "switched to b and passing through")
+
+	data := []byte("after-switch")
+	buffer := buf.New() // no front headroom, as the copy loop sized it for a
+	buffer.Write(data)
+	require.NotPanics(t, func() { require.NoError(t, fc.WriteBuffer(buffer)) })
+	got = make([]byte, len(data))
+	_, err = io.ReadFull(c, got)
+	require.NoError(t, err)
+	assert.Equal(t, data, got)
 }
 
 // Review: a ClientHello split across writes is still recognised.

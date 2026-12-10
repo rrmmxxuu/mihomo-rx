@@ -1329,7 +1329,14 @@ func (c *rxFailoverConn) ReadBuffer(buffer *buf.Buffer) error {
 // WriteBuffer implements N.ExtendedWriter.
 func (c *rxFailoverConn) WriteBuffer(buffer *buf.Buffer) error {
 	if conn := c.passConn(); conn != nil {
-		return conn.WriteBuffer(buffer)
+		// The caller sized buffer's headroom for the connection current when its copy
+		// started; after a switch the final one may need more (vision: 2 bytes front).
+		if buffer.Start() >= N.CalculateFrontHeadroom(conn) && buffer.FreeLen() >= N.CalculateRearHeadroom(conn) {
+			return conn.WriteBuffer(buffer)
+		}
+		defer buffer.Release()
+		_, err := conn.Write(buffer.Bytes())
+		return err
 	}
 	defer buffer.Release()
 	_, err := c.Write(buffer.Bytes())

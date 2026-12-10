@@ -54,10 +54,24 @@ type rxURLTest struct {
 	targetFails map[string]map[C.Proxy]time.Time // target -> member -> its last failure there
 	guardUntil  time.Time                        // no blame before this: widespread problem
 
-	// wmu guards waiting: connections whose first member has not answered yet. Lock
-	// order: rxFailoverConn.mu, then wmu; mu and wmu are never held together.
+	// wmu guards waiting: connections whose first member has not answered yet (their
+	// own wrapper, or an attempt of an outer fallback's relay plan). Lock order:
+	// rxFailoverConn.mu, then wmu; mu and wmu are never held together.
 	wmu     sync.Mutex
-	waiting map[C.Proxy]map[*rxFailoverConn]struct{}
+	waiting map[C.Proxy]map[rxWaiter]struct{}
+
+	// cues (rx8): outer fallbacks to tell about group-wide trouble. cmu guards cues and
+	// lastCue and is never held together with mu or wmu.
+	cmu     sync.Mutex
+	cues    map[rxCueListener]struct{}
+	lastCue map[string]time.Time
+}
+
+// rxWaiter is a connection waiting for a member's first answer; provenBad tells it the
+// member was proven bad on another connection (for its target, or for the group).
+type rxWaiter interface {
+	rxWaitTarget() string
+	provenBad()
 }
 
 func newRXURLTest(opt URLTestOption, testTimeoutMs int) *rxURLTest {
@@ -92,7 +106,9 @@ func newRXURLTest(opt URLTestOption, testTimeoutMs int) *rxURLTest {
 		realFails:       map[C.Proxy][]time.Time{},
 		charged:         map[C.Proxy]time.Time{},
 		targetFails:     map[string]map[C.Proxy]time.Time{},
-		waiting:         map[C.Proxy]map[*rxFailoverConn]struct{}{},
+		waiting:         map[C.Proxy]map[rxWaiter]struct{}{},
+		cues:            map[rxCueListener]struct{}{},
+		lastCue:         map[string]time.Time{},
 	}
 }
 
@@ -379,7 +395,7 @@ func (r *rxURLTest) scoreText(p C.Proxy, testUrl string) string {
 // caller's deadline has passed its later cancellation cannot be observed (go1.20), so a
 // retest outlives a shutdown by at most one budget.
 func recheckContext(parent context.Context, budget time.Duration) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	ctx, cancel := context.WithTimeout(C.WithRXProbe(context.Background()), budget) // still a probe (rx8)
 	go func() {
 		select {
 		case <-parent.Done():
@@ -441,6 +457,9 @@ func (u *URLTest) RecheckURLTest(ctx context.Context, trace *C.URLTestTrace, pro
 			r.mu.Unlock()
 		}
 		log.Infoln("[rx] %s: test through %s failed, recheck through %s failed too", u.Name(), failed.Name(), next.Name())
+		if !errors.Is(rctx.Err(), context.Canceled) {
+			u.rxCue("recheck failed twice") // rx8: once per round, see rxCue
+		}
 		return 0, false
 	}
 

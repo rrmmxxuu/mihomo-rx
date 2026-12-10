@@ -108,6 +108,7 @@ func (u *URLTest) healthCheck() {
 	u.fastSingle.Reset()
 	u.GroupBase.healthCheck()
 	u.fastSingle.Reset()
+	u.rxAfterHealthCheck() // mihomo-rx
 }
 
 func (u *URLTest) fast(touch bool) C.Proxy {

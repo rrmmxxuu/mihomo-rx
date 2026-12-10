@@ -160,6 +160,7 @@ func (r *rxURLTest) charge(u *URLTest, p C.Proxy, target string) {
 			u.fastSingle.Reset()
 			log.Infoln("[rx] %s: %d members failed within %ds: widespread problem, no penalty",
 				u.Name(), n, int(rxCascadeWindow.Seconds()))
+			u.rxCue("cascade guard") // rx8: an outer fallback may verify the whole group
 			return
 		}
 		r.suspect[p] = now
@@ -187,9 +188,9 @@ func (r *rxURLTest) charge(u *URLTest, p C.Proxy, target string) {
 	}
 
 	r.wmu.Lock()
-	waiting := make([]*rxFailoverConn, 0, len(r.waiting[p]))
+	waiting := make([]rxWaiter, 0, len(r.waiting[p]))
 	for c := range r.waiting[p] {
-		if group || c.target == target {
+		if group || c.rxWaitTarget() == target {
 			waiting = append(waiting, c)
 		}
 	}
@@ -373,7 +374,7 @@ func (u *URLTest) rxPick(ctx context.Context, metadata *C.Metadata, proxy C.Prox
 
 // rxAvoid returns the member to use instead of proxy for this connection, or nil.
 func (u *URLTest) rxAvoid(ctx context.Context, metadata *C.Metadata, proxy C.Proxy) C.Proxy {
-	if !u.rxFailoverAllowed(ctx, proxy) {
+	if !u.rxAvoidAllowed(ctx, proxy) {
 		return nil
 	}
 	r := u.rx
@@ -445,10 +446,18 @@ func rxPrefixKey(ip netip.Addr) string {
 }
 
 // rxFailoverAllowed: not for health checks (they measure the member itself, and recheck
-// covers them), not for a pinned member, and only with another member to go to.
+// covers them), not for a pinned member, and only with another member to go to. Not
+// either for one attempt of an outer fallback's relay plan (rx8): that plan races it.
 func (u *URLTest) rxFailoverAllowed(ctx context.Context, proxy C.Proxy) bool {
+	return !C.RXCoordinatedFrom(ctx) && u.rxAvoidAllowed(ctx, proxy)
+}
+
+// rxAvoidAllowed is rxFailoverAllowed for per-target avoidance, which an outer relay
+// attempt keeps (it only picks the member, it does not race). Probes never avoid: they
+// must measure the member they were sent to.
+func (u *URLTest) rxAvoidAllowed(ctx context.Context, proxy C.Proxy) bool {
 	r := u.rx
-	if r == nil || !r.failover || proxy == nil || C.URLTestTraceFrom(ctx) != nil {
+	if r == nil || !r.failover || proxy == nil || C.URLTestTraceFrom(ctx) != nil || C.RXProbeFrom(ctx) {
 		return false
 	}
 	r.mu.Lock()
@@ -827,16 +836,32 @@ func (c *rxFailoverConn) dest() string { return c.meta.RemoteAddress() }
 func (c *rxFailoverConn) armLocked() {
 	c.phase = rxFoArmed
 	c.timer = time.AfterFunc(c.timeout, c.onTimeout)
-	r := c.u.rx
+	c.u.rx.addWaiter(c.primary, c)
+}
+
+func (r *rxURLTest) addWaiter(p C.Proxy, w rxWaiter) {
 	r.wmu.Lock()
-	set := r.waiting[c.primary]
+	set := r.waiting[p]
 	if set == nil {
-		set = map[*rxFailoverConn]struct{}{}
-		r.waiting[c.primary] = set
+		set = map[rxWaiter]struct{}{}
+		r.waiting[p] = set
 	}
-	set[c] = struct{}{}
+	set[w] = struct{}{}
 	r.wmu.Unlock()
 }
+
+func (r *rxURLTest) removeWaiter(p C.Proxy, w rxWaiter) {
+	r.wmu.Lock()
+	if set := r.waiting[p]; set != nil {
+		delete(set, w)
+		if len(set) == 0 {
+			delete(r.waiting, p)
+		}
+	}
+	r.wmu.Unlock()
+}
+
+func (c *rxFailoverConn) rxWaitTarget() string { return c.target }
 
 // leaveArmedLocked stops the timer and the registration; safe to call in any phase.
 func (c *rxFailoverConn) leaveArmedLocked() {
@@ -845,15 +870,7 @@ func (c *rxFailoverConn) leaveArmedLocked() {
 	}
 	c.timer.Stop()
 	c.timer = nil
-	r := c.u.rx
-	r.wmu.Lock()
-	if set := r.waiting[c.primary]; set != nil {
-		delete(set, c)
-		if len(set) == 0 {
-			delete(r.waiting, c.primary)
-		}
-	}
-	r.wmu.Unlock()
+	c.u.rx.removeWaiter(c.primary, c)
 }
 
 func (c *rxFailoverConn) passLocked() {

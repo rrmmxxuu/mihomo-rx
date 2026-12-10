@@ -50,6 +50,8 @@ const (
 	rxBackoffWindow          = 10 * time.Minute // degrading again this soon after a return backs off
 	rxBackoffReset           = 30 * time.Minute // without degrading, the backoff resets
 	rxRegressParallel        = 2
+	rxVerifyParallel         = 2                // verifications of a group at a time; the rest queue
+	rxControlReuse           = 15 * time.Second // a control path's measurement serves the round
 	rxObserveEvery           = time.Second
 )
 
@@ -161,6 +163,9 @@ type rxFb struct {
 	scheduling  bool
 	listening   map[*URLTest]struct{}
 	waiting     map[string]map[*rxAttempt]struct{} // member name -> attempts not answered yet
+	vqueue      []rxVerifyJob                      // verifications waiting for a worker
+	vrunning    int                                // verification workers (<= rxVerifyParallel)
+	controlSeen map[rxRegKey]rxMeasuredAt          // control paths measured this round
 }
 
 func newRXFb(f *Fallback, opt FallbackOption) *rxFb {
@@ -216,6 +221,7 @@ func newRXFb(f *Fallback, opt FallbackOption) *rxFb {
 		avoid:            map[string]map[string]time.Time{},
 		listening:        map[*URLTest]struct{}{},
 		waiting:          map[string]map[*rxAttempt]struct{}{},
+		controlSeen:      map[rxRegKey]rxMeasuredAt{},
 	}
 	// §12.6: exactly 204, whatever the group's expected-status (which keeps applying to
 	// its regular tests)

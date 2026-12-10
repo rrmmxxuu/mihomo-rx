@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -498,6 +499,7 @@ func TestRXDegradeControlIsIndependent(t *testing.T) {
 		e.pr.set("m3", 80)
 		e.degradeNow(m2, "m2")
 		e.pr.set("m1", 0, "m2", 80, "m3", 0)
+		e.clk.Add(time.Minute) // a new round: m3 is measured again
 		e.cue(m1, nil)
 		assert.NotEqual(t, rxDegraded, e.member(m1).state, "degraded m2 passing proves nothing")
 	})
@@ -705,5 +707,55 @@ func TestRXRelayReleasesAfterBlame(t *testing.T) {
 		_, err = io.ReadFull(c, make([]byte, 4))
 		require.NoError(t, err)
 		require.Eventually(t, func() bool { return rxReleased(c) }, 2*time.Second, 5*time.Millisecond)
+	})
+}
+
+// Review 2, item 11: in a total outage of a big group the verification work stays
+// bounded: at most two verifications at a time (the rest wait in one queue), and a
+// control path measured once is reused for the round instead of being measured again by
+// every verification.
+func TestRXVerificationWorkBounded(t *testing.T) {
+	const n = 20
+	setup := func(t *testing.T) (*rxDegEnv, []C.Proxy) {
+		members := make([]C.Proxy, n)
+		for i := range members {
+			members[i] = rxLeaf(string(rune('a'+i)), rxRefused, 100)
+		}
+		return newRXDeg(t, rxDegOpt, members...), members
+	}
+	t.Run("one control measurement per path and round", func(t *testing.T) {
+		e, members := setup(t)
+		for _, m := range members { // cues one after another: every member fails
+			e.cue(m, nil)
+		}
+		calls := e.pr.callList()
+		assert.LessOrEqual(t, len(calls), 2*n, "probes: %d", len(calls))
+		for _, m := range members {
+			assert.NotEqual(t, rxDegraded, e.member(m).state)
+		}
+	})
+	t.Run("two verifications at a time", func(t *testing.T) {
+		e, members := setup(t)
+		gates := make([]chan struct{}, n)
+		for i, m := range members {
+			gates[i] = e.pr.gate(m.Name())
+		}
+		base := runtime.NumGoroutine()
+		for _, m := range members {
+			e.s.cue(m, "test cue", nil)
+		}
+		<-e.pr.entered
+		<-e.pr.entered
+		time.Sleep(50 * time.Millisecond)
+		assert.LessOrEqual(t, runtime.NumGoroutine()-base, 6, "goroutines while %d members wait for verification", n)
+		for _, m := range members {
+			assert.True(t, e.member(m).verifying, "%s: suspect while queued", m.Name())
+		}
+		for _, g := range gates {
+			close(g)
+		}
+		for range members {
+			e.waitVerify()
+		}
 	})
 }

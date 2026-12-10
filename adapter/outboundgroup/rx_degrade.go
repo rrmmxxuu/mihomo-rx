@@ -292,13 +292,53 @@ func (s *rxFb) cue(m C.Proxy, why string, rescuer C.Proxy) {
 		s.mu.Unlock()
 		return
 	}
-	ms.verifying = true
+	ms.verifying = true // suspect from now on, also while it waits in the queue
 	ms.verifyID++
-	id, gen := ms.verifyID, s.gen
-	s.wg.Add(1)
+	s.vqueue = append(s.vqueue, rxVerifyJob{m: m, id: ms.verifyID, gen: s.gen, why: why, rescuer: rescuer})
+	start := s.vrunning < rxVerifyParallel
+	if start {
+		s.vrunning++
+		s.wg.Add(1)
+	}
 	s.mu.Unlock()
 	log.Debugln("[SmartLite] %s: %s %s: verifying", s.f.Name(), m.Name(), why)
-	go s.verify(m, id, gen, why, rescuer)
+	if start {
+		go s.verifyWorker()
+	}
+}
+
+// rxVerifyJob is a verification waiting in the group's queue.
+type rxVerifyJob struct {
+	m       C.Proxy
+	id, gen uint64
+	why     string
+	rescuer C.Proxy
+}
+
+// verifyWorker runs queued verifications one after another; at most rxVerifyParallel
+// workers per group, so a big group in a total outage queues its members instead of
+// probing them all at once. A retired group drops its queue.
+func (s *rxFb) verifyWorker() {
+	defer s.wg.Done()
+	for {
+		s.mu.Lock()
+		if len(s.vqueue) == 0 || s.retired {
+			for _, j := range s.vqueue {
+				if ms := s.peekLocked(j.m); ms != nil && ms.verifyID == j.id {
+					ms.verifying = false
+				}
+			}
+			s.vqueue = nil
+			s.vrunning--
+			s.mu.Unlock()
+			return
+		}
+		j := s.vqueue[0]
+		s.vqueue[0] = rxVerifyJob{}
+		s.vqueue = s.vqueue[1:]
+		s.mu.Unlock()
+		s.verify(j.m, j.id, j.gen, j.why, j.rescuer)
+	}
 }
 
 // --- probes -------------------------------------------------------------------------
@@ -397,7 +437,6 @@ func (r rxMeasured) String() string {
 // --- verification -------------------------------------------------------------------
 
 func (s *rxFb) verify(m C.Proxy, id, gen uint64, why string, rescuer C.Proxy) {
-	defer s.wg.Done()
 	if s.verifyDone != nil {
 		defer s.verifyDone()
 	}
@@ -548,21 +587,59 @@ func (s *rxFb) controls(m, rescuer C.Proxy, mine []rxPath) []rxControl {
 	return out
 }
 
+// rxMeasuredAt is a control path's measurement and when it was taken.
+type rxMeasuredAt struct {
+	r  rxMeasured
+	at time.Time
+}
+
 // findControl measures the controls one at a time, in order, until one passes within
-// limit on the path it was fixed with.
+// limit on the path it was fixed with. A path measured as control within the round
+// (rxControlReuse, the same node, selection and generation) is not measured again.
 func (s *rxFb) findControl(controls []rxControl, limit time.Duration) (*rxControl, rxMeasured) {
 	for i := range controls {
 		if s.ctx.Err() != nil {
 			break
 		}
 		c := &controls[i]
-		d, err := s.measure(c.path.leaf)
-		r := rxMeasured{path: c.path, delay: d, err: err}
+		r, ok := s.controlMeasured(c.path)
+		if !ok {
+			d, err := s.measure(c.path.leaf)
+			r = rxMeasured{path: c.path, delay: d, err: err}
+			if s.ctx.Err() == nil {
+				s.controlStore(c.path, r)
+			}
+		}
 		if r.within(limit) && s.stillOn(c.p, c.path, true) {
 			return c, r
 		}
 	}
 	return nil, rxMeasured{}
+}
+
+func (s *rxFb) controlMeasured(p rxPath) (rxMeasured, bool) {
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.controlSeen[rxRegKey{leaf: p.leaf, sel: p.sel, gen: s.gen}]
+	if !ok || now.Sub(e.at) >= rxControlReuse {
+		return rxMeasured{}, false
+	}
+	return e.r, true
+}
+
+// controlStore keeps a control measurement for the round; older ones are dropped, so the
+// store holds at most the paths of one round (one per member).
+func (s *rxFb) controlStore(p rxPath, r rxMeasured) {
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, e := range s.controlSeen {
+		if now.Sub(e.at) >= rxControlReuse || k.gen != s.gen {
+			delete(s.controlSeen, k)
+		}
+	}
+	s.controlSeen[rxRegKey{leaf: p.leaf, sel: p.sel, gen: s.gen}] = rxMeasuredAt{r: r, at: now}
 }
 
 // degradeLocked sets ms Degraded and its hold: recover-hold, 2.5x when it degrades again

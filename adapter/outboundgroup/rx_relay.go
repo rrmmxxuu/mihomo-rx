@@ -185,6 +185,7 @@ type rxRelayConn struct {
 	failErr   error
 	late      *rxLate
 	wit       *rxWitnesses
+	reported  []*URLTest // url-tests told about a failed dial of this connection
 	closed    bool
 	readDL    time.Time
 	writeDL   time.Time
@@ -392,7 +393,8 @@ func (c *rxRelayConn) endedLocked(a *rxAttempt, now time.Time) func() {
 	var dialFailed func()
 	if a.state == rxAtFailed && !a.connected {
 		cand, idx, err := a.cand, a.idx, a.err
-		dialFailed = func() { c.s.dialFailed(cand, idx, err) }
+		inner := cand.inner != nil && !rxReported(&c.reported, cand.inner)
+		dialFailed = func() { c.s.dialFailed(cand, idx, err, inner) }
 	}
 	if c.racingLocked() && !c.laterLiveLocked(a) {
 		c.startLocked(now)

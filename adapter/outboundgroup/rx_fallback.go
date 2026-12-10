@@ -696,6 +696,7 @@ func (f *Fallback) rxListen(ctx context.Context, metadata *C.Metadata) (C.Packet
 	orig := *metadata
 	actx := C.WithRXCoordinated(ctx)
 	var firstErr error
+	var reported []*URLTest
 	for i, c := range cands {
 		if ctx.Err() != nil {
 			break
@@ -706,7 +707,7 @@ func (f *Fallback) rxListen(ctx context.Context, metadata *C.Metadata) (C.Packet
 			if firstErr == nil {
 				firstErr = err
 			}
-			s.dialFailed(c, i, err)
+			s.dialFailed(c, i, err, c.inner != nil && !rxReported(&reported, c.inner))
 			continue
 		}
 		if c.inner != nil {
@@ -731,9 +732,11 @@ func (f *Fallback) rxListen(ctx context.Context, metadata *C.Metadata) (C.Packet
 
 // dialFailed keeps upstream's dial-failure health checks (a trigger only): of the group
 // for its first member, of an expanded url-test for its node. Only for real failures,
-// never for attempts the relay cancelled.
-func (s *rxFb) dialFailed(c rxCand, idx int, err error) {
-	if c.inner != nil {
+// never for attempts the relay cancelled, and once per group and connection, as
+// upstream's own dial reports them (inner is false for a url-test already told about
+// this connection: upstream's handler is not safe for two calls at once).
+func (s *rxFb) dialFailed(c rxCand, idx int, err error, inner bool) {
+	if c.inner != nil && inner {
 		c.inner.onDialFailed(c.leaf.Type(), err, c.inner.healthCheck)
 	}
 	if idx == 0 {
@@ -753,4 +756,15 @@ func (gb *GroupBase) rxOnDialSuccess() {
 	if !gb.failedTesting.Load() {
 		gb.failedTimes = 0
 	}
+}
+
+// rxReported reports whether u is in *seen, adding it.
+func rxReported(seen *[]*URLTest, u *URLTest) bool {
+	for _, v := range *seen {
+		if v == u {
+			return true
+		}
+	}
+	*seen = append(*seen, u)
+	return false
 }

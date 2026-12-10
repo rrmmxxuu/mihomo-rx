@@ -831,27 +831,13 @@ func (f *Fallback) rxListen(ctx context.Context, metadata *C.Metadata) (C.Packet
 // for its first member, of an expanded url-test for its node. Only for real failures,
 // never for attempts the relay cancelled, and once per group and connection, as
 // upstream's own dial reports them (inner is false for a url-test already told about
-// this connection: upstream's handler is not safe for two calls at once).
+// this connection: one connection counts once toward a url-test's failure streak).
 func (s *rxFb) dialFailed(c rxCand, idx int, err error, inner bool) {
 	if c.inner != nil && inner {
 		c.inner.onDialFailed(c.leaf.Type(), err, c.inner.healthCheck)
 	}
 	if idx == 0 {
 		s.f.onDialFailed(c.member.Type(), err, s.f.healthCheck)
-	}
-}
-
-// rxOnDialSuccess is onDialSuccess for the relay, whose commits run on many goroutines
-// at once: upstream writes failedTimes without its lock. Here the write takes the lock
-// onDialFailed holds, and is skipped while that lock is busy (a failure being counted
-// or a health check under way) rather than waiting for it on a client's goroutine.
-func (gb *GroupBase) rxOnDialSuccess() {
-	if !gb.failedTestMux.TryLock() {
-		return
-	}
-	defer gb.failedTestMux.Unlock()
-	if !gb.failedTesting.Load() {
-		gb.failedTimes = 0
 	}
 }
 

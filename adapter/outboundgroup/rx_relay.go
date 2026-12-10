@@ -866,7 +866,7 @@ func (c *rxRelayConn) commitLocked(w *rxAttempt, mode rxCommitMode, now time.Tim
 		}
 		if mode == rxCommitValid || mode == rxCommitDirect {
 			c.s.carried(w.cand.member)
-			c.s.f.rxOnDialSuccess()
+			c.s.f.onDialSuccess()
 		}
 		for i, stop := range dialStops {
 			time.AfterFunc(dialStopIn[i], stop)

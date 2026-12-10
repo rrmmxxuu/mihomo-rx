@@ -14,7 +14,12 @@
 | 3833c5aa | 测试 |
 | 49657fda | 日志前缀 `[rx]` → `[SmartLite]` |
 | 85e90bdc | 内层 url-test 的拨号失败每连接只报一次（-race 发现） |
-| （本文件） | 实现说明 |
+| 42d472a9 | 实现说明 |
+| 3d527758 | 评审修正：已接收的客户端字节必达路由；包装连接的赢家清掉计划截止（见 §9） |
+| 32480716 | 评审修正：策略成员（REJECT 等）对接力是终止性的 |
+| c99eac24 | 评审修正：重放与回复的分帧更严格 |
+| dafd5ffd | 评审的回归测试（rx_relay_review_test.go） |
+| （本次） | 本说明更新 |
 
 ## 2. 按文件说明
 
@@ -56,6 +61,7 @@
 - 计划构建：
   - 依次为 m1 的两个叶子、m2… 的首个叶子、再补各成员的备选；同一叶子去重；最多 4 个；UDP 只留支持 UDP 的成员。
   - 只展开 rx url-test 成员，其余成员不透明，整体拨号。
+  - 策略成员（`rxIsPolicy`：REJECT、REJECT-DROP、PASS、COMPATIBLE、DNS，按成员本身或经 `rxUnwrapLeaf` 得到的当前选择判断，如 Select 当前选中 REJECT）是终止性的：排在首位时不接力，连接完全走上游路径；排在后面时计划在它之前截断（先截到 4 个再截断）；url-test 的策略叶子也不作为备选拨号。TCP、UDP 相同。
 - UDP（`rxListen`）：
   - 顺序接力；每次尝试前恢复调用方的 metadata 原样。
   - 赢家对 metadata 的改动保留，供 NAT 使用。
@@ -66,11 +72,14 @@
   - a0=0，a1=T0，a2=T0+1 s，a3=T0+2 s；T0 = clamp(2×中位延迟, 1.0, 1.5 s)。
   - 明确失败时立即启动下一个；单一游标 `startLocked`。
   - 截止 D = 首拨 + 5 s，且不晚于调用方的截止；赢家脱离 D。
+  - 脱离 D 用 `SetReadDeadline(time.Time{})` 和 `SetWriteDeadline(time.Time{})` 两个 setter，不用 `SetDeadline`：`deadline.Conn` 没有自己的 `SetDeadline`，被提升的内层方法绕过它的读管道，计划的读截止会留在赢家上（评审 bug 2）。调用方的 `SetDeadline` 也拆成两个 setter 转发。
 - 首个连上的路由由调用方自己的 goroutine 服务，`DialContext` 此时就返回。
 - 客户端首包处理：
   - 完整、可重放的 ClientHello（无 early_data、≤64 KiB）发往每条连上的路由，第一个 ServerHello 获胜。
   - 收到 alert 只推进计划；没有更好的结果时把第一个 alert 交给客户端。
-  - 其他首包（非 TLS、early_data、空写、先读后写、空闲时到达 D）直接定为第一个连上的路由。
+  - 其他首包（非 TLS、early_data、空写、先读后写、空闲时到达 D、超过 64 KiB）直接定为第一个连上的路由。
+  - 定路时，赢家尚未收到的已接收字节成为 `unsent`：直接定路时是全部暂存字节（含 ClientHello 前缀），竞速赢家是 ClientHello 之后的字节。`unsent` 在写锁 `wmu` 下按顺序只写一次，先于之后的任何写和半关闭；写出之前 `passConn` 返回 nil，sing 的 copy 不能绕过协调器。
+  - 半关闭（CloseWrite）：空闲时立即定为第一个路由（不可能再凑齐 ClientHello），先写暂存字节再半关闭；竞速中推迟到赢家确定、其 `unsent` 写完之后；定路后先 flush 再半关闭。
 - 定路之前：
   - `NeedHandshake` 为 true，tunnel 在拨号步骤里预写 peek 到的字节。
   - 读等待；ClientHello 之后的写先暂存。
@@ -113,8 +122,8 @@
   - provider 换掉成员后，残留状态被清理，调度器随之停止。
 
 **adapter/outboundgroup/rx_tls.go**（新）
-- `rxClassifyHello`：按记录长度判断 ClientHello，支持多记录拼装，返回精确长度（用于按需精确分配缓冲）。
-- `rxIsServerHello`：判定 `16 03 xx len len 02`。
+- `rxClassifyHello`：按记录长度判断 ClientHello，支持多记录拼装，返回精确长度（用于按需精确分配缓冲）。只有最后一个记录恰好结束在 ClientHello 消息末尾时才可重放；记录里在 ClientHello 之后还带别的字节时不重放（直接定路）。
+- `rxIsServerHello`：判定 `16 03 xx len len 02`，并要求记录长度 ≥4（能容纳完整的握手头）。
 
 ## 3. 偏离与取舍（均选较安全的一侧）
 
@@ -136,6 +145,10 @@
 13. 每个连接、每个内层 url-test 只调用一次上游 `onDialFailed`：上游的 "connection refused" 分支在锁外跑健康检查，并发两次是数据竞争。外层 fallback 本来就只对 a0 调用一次。
 14. 上游 `onDialSuccess` 在锁外写 failedTimes。接力路径改用 `rxOnDialSuccess`：取同一把锁，锁忙时跳过，不在客户端 goroutine 上等待健康检查。上游自身路径未改。
 15. 日志 `recovered (n rounds, …)` 中，n 是到回归时连续通过的轮数，hold 期间也会累计，所以可能大于 recover-checks；括号里只列最近 recover-checks 个延迟。
+16. 策略成员（REJECT、REJECT-DROP、PASS、COMPATIBLE、DNS）终止计划，而不是被当作"失败的尝试"跳过（评审 bug 3）。排在后面的策略成员截断计划：前面的尝试都失败时，连接返回 ErrRXPlanExhausted，而不是去拨策略成员。这与上游一致：上游只拨所选成员一次。
+17. ClientHello 记录在消息之后还带字节（规格未覆盖）：不重放，直接定为第一个路由，所有已接收字节原样交付。
+18. websocket early-data（`websocketWithEarlyDataConn`）和 TFO（`tfoConn`）在懒拨号完成前，deadline setter 是空操作。重放写会触发真正的拨号/握手，可能卡住，直到协调器在定路时或 D 时关闭连接。所以这类连接的重放写受 D 约束而不是受预算约束。卡住的写算"未完成的重放"，不作证据（损失精度，不会误判）。
+19. 空闲时 CloseWrite 立即定路（见 §2 relay 部分）。规格没有写半关闭。
 
 ## 4. 测试发现并修正的问题（219c7ae0、85e90bdc）
 
@@ -232,25 +245,34 @@ ns/op 都在 21–30 µs，偶有调度抖动的离群值，不作比较。
   - TestRXTrackerRefreshAndJSON（与上游编码逐字段比对，并发快照）、TestRXTrackerPlainConn。
   - TestRXRetireOnReload、TestRXPlanExhaustedStopsRetry（含反例）。
   - BenchmarkRXCommonPath、TestRXRetainedPerConn（测量，`-short` 跳过）。
+- **代码评审的回归测试**（rx_relay_review_test.go，见 §9）
+  - TestRXRelayKeptBytesReachTheRoute：ClientHello 分两次写、中间到达 D；看似 TLS 实则不是；第二次写里才出现 early_data；超过 64 KiB；ClientHello 之后的字节与后续写按序到达竞速赢家。
+  - TestRXRelayWinnerDeadlineCleared：赢家用 `deadline.NewConn` 包装，分首个路由、竞速赢家两种，各用 Read 和 `N.UnwrapReader` 拆包后读，传输跨过 D；另有调用方在定路前设截止、定路后清除的情形。
+  - TestRXRelayPolicyMemberIsTerminal：REJECT / REJECT-DROP / PASS 排首位（不接力，后面的成员拨号次数为 0）；REJECT 在中间（计划在它之前截断）；Select 当前选中 REJECT；UDP。
+  - TestRXReplayFraming：零长度握手记录后跟 0x02 不算 ServerHello；记录在 ClientHello 之后还带字节时不重放。
+  - TestRXRelayHalfClose：空闲时（前缀、然后 EOF）；竞速中（赢家及其字节之后才 EOF）。
+  - TestRXRelayLateLoserDialClosed：不理会 ctx 的拨号在定路后才返回，其连接被关闭。
 
 已有测试的含义未改动。
 
-最终运行结果：
+最终运行结果（评审修正后，提交 dafd5ffd 的代码）：
 
 ```
 $ go build ./... && go vet ./adapter/... ./tunnel/...      # 通过
 $ go test -race -count=1 ./adapter/... ./tunnel/... ./constant/...
-ok  	github.com/metacubex/mihomo/adapter	1.047s
-ok  	github.com/metacubex/mihomo/adapter/inbound	1.013s
-ok  	github.com/metacubex/mihomo/adapter/outbound	1.012s
-ok  	github.com/metacubex/mihomo/adapter/outboundgroup	42.396s
-ok  	github.com/metacubex/mihomo/adapter/provider	1.016s
-ok  	github.com/metacubex/mihomo/tunnel	1.009s
+ok  	github.com/metacubex/mihomo/adapter	1.051s
+ok  	github.com/metacubex/mihomo/adapter/inbound	1.012s
+ok  	github.com/metacubex/mihomo/adapter/outbound	1.011s
+ok  	github.com/metacubex/mihomo/adapter/outboundgroup	46.101s
+ok  	github.com/metacubex/mihomo/adapter/provider	1.014s
+ok  	github.com/metacubex/mihomo/tunnel	1.008s
 ok  	github.com/metacubex/mihomo/tunnel/statistic	1.015s
 ok  	github.com/metacubex/mihomo/constant	1.009s
+$ go test -race -count=3 ./adapter/outboundgroup/
+ok  	github.com/metacubex/mihomo/adapter/outboundgroup	136.109s
 ```
 
-此外，`adapter/outboundgroup` 用 `-race -count=3` 连续跑过多次，全部通过。
+评审修正的两个中间提交（3d527758、32480716）各自从 git archive 单独构建并 vet 通过。c99eac24 与 dafd5ffd 的差别只是新增的测试文件。
 
 ## 7. 日志前缀
 
@@ -264,3 +286,45 @@ ok  	github.com/metacubex/mihomo/constant	1.009s
 - 回放测试的时间是压缩的：relay 用测试时间表（T0 150 ms），线索与回归用虚拟时钟。生产时间表下见证者会让成员证据晚到最多 1.5 s。
 - 线索之一"完整一轮全员失败"只走 URLTest.healthCheck 路径（§3.8）。
 - 工作区说明：本分支位于一个独立 clone 中（`.../agent-ae9ab96ef98b7fe14/mihomo-rx8`），没有推送到任何远端。需要的话从该路径 fetch `rx8-smartlite`。
+- ws early-data / TFO 出站在 rx8 下的真实行为（§3.18）只按代码推断，没有测过。
+
+## 9. 代码评审修正（3d527758、32480716、c99eac24，测试 dafd5ffd）
+
+每个问题都先用评审给的复现测试（/tmp/rx8-code-review/rx_audit_test.go）确认失败，修正后改写成套件里的回归测试（§6）。
+
+1. **已接收的 ClientHello 前缀丢失**（严重）
+   - 现象：ClientHello 分两次写，第一次写后到达 D，直接定路时只有第二次写的字节到达路由。
+   - 修正：每次定路都生成 `unsent`（§2 relay），在 `wmu` 下按序只写一次，写完之前不允许 sing 拆包。
+   - 逐一核对的透传路径：D、计划用尽、解析失败（非 TLS）、early_data、超过 64 KiB、armed 时 Close / CloseWrite、竞速赢家的后续字节。
+   - Close 时丢弃 `unsent`（客户端已放弃）。
+2. **包装连接的赢家留着 5 s 截止**（严重）
+   - 原因：`adapter/outbound/base.go` 的 `NewConn` 把所有非 `syscall.Conn`、非 ipstack 的连接包进 `deadline.NewConn`。`deadline.Conn` 没有自己的 `SetDeadline`，提升上来的内层方法绕过读管道，所以 `SetDeadline(time.Time{})` 清不掉计划的读截止，赢家在 D 时读超时。
+   - 修正：定路时用 `SetReadDeadline` / `SetWriteDeadline` 清除；调用方的 `SetDeadline` 也拆成两个 setter 转发。
+   - 变异检查：撤销定路处的修正，4 个子测试失败；撤销转发，调用方子测试失败。
+3. **REJECT 等策略成员被跳过**：见 §2 计划构建和 §3.16。
+4. **分帧**：见 §2 rx_tls.go 和 §3.17。
+
+用 `deadline.NewConn` / `N.NewDeadlineConn` 包装的位置（grep 结果）：
+- 出站：
+  - `adapter/outbound/base.go` 的 `NewConn`：包装所有非裸 TCP 的连接，如 vless（含 REALITY/vision）、vmess、trojan、shadowsocks（含 shadow-tls 等插件）、ssr、snell、带 TLS 的 http/socks5，以及 anytls、hysteria/hysteria2、tuic、mieru、sudoku、singmux 等会话型出站的流。按类型判断推得。
+  - 不包装：裸 `*net.TCPConn`（direct、不带 TLS 的 socks5/http）和 ipstack 连接。
+  - `transport/vmess/websocket.go`：ws 连接（三处）。
+- 入站（与本功能无关）：listener/shadowsocks、listener/sudoku、listener/sing，以及 transport/xhttp、gun、trusttunnel 的服务端。
+- 自定义 deadline 实现：`websocketWithEarlyDataConn` 和 `tfoConn`（拨号前 setter 为空操作，见 §3.18）、gun、xhttp、anytls stream。两个 setter 分开调用对它们都正确。
+
+评审要求的额外检查：
+
+- **(a) 半关闭**：
+  - 空闲、armed、竞速、定路后四种状态都核对过，规则见 §2 relay。
+  - 半关闭总在已接收字节之后。
+  - armed 时的 Close 关闭全部尝试，不写 `unsent`。
+- **(b) 拨号阶段带握手的出站与截止/取消**：
+  - vless（含 REALITY/vision）、vmess、trojan、shadowsocks（含 shadow-tls）、ssr、snell、socks5、http、ssh、sudoku 都用 `SetupContextForConn`（已 grep 确认）。协调器在定路或 D 时取消 ctx，连接被关闭，握手中断。
+  - 会话型出站（anytls、mieru、hysteria/2、tuic、singmux、wireguard 等）把 ctx 传给各自的客户端。
+  - ws early-data 和 TFO 的握手发生在第一次写，也就是重放写。它们的 deadline 在拨号前是空操作，所以重放写只受 D 约束：协调器在定路或 D 时关闭连接，写随即返回。这类卡住的写不作证据（§3.18）。
+  - 不理会 ctx 的 `DialContext` 会保留自己的 goroutine，直到出站自身超时；它返回的连接会被关闭，见 (c)。
+- **(c) 赢家确定后的泄漏**：
+  - 定路后才返回的失败方拨号：连接被立即关闭（TestRXRelayLateLoserDialClosed）。
+  - 见证者：通过 `witnessDone` 关闭连接。
+  - 等待登记：在尝试结束、定路或关闭时清理（已有测试断言为 0）。
+  - TestRXRelayThreeStuckAttempts 和 TestRXRegressSchedulerLifecycle 检查 goroutine 无泄漏。

@@ -425,7 +425,7 @@ func TestRXCooldownCheckStaleLater(t *testing.T) {
 // flight and stalls (no EOF); the second answers. The client gets the second's reply,
 // through real TCP (the goroutine path) and through pipes.
 func TestRXRelayPartialReplyThenStall(t *testing.T) {
-	for _, n := range []int{1, 5, 20, len(rxServerHello) - 1} {
+	for _, n := range []int{1, 5, 20, len(rxBareServerHello) - 1} {
 		n := n
 		t.Run(fmt.Sprintf("tcp %d bytes", n), func(t *testing.T) {
 			stall := make(chan struct{})
@@ -433,7 +433,7 @@ func TestRXRelayPartialReplyThenStall(t *testing.T) {
 				if _, err := rxReadRecord(c); err != nil {
 					return
 				}
-				_, _ = c.Write(rxServerHello[:n])
+				_, _ = c.Write(rxBareServerHello[:n])
 				<-stall
 			})
 			t.Cleanup(func() { close(stall) }) // before rxServe's own cleanup waits for it
@@ -457,7 +457,7 @@ func TestRXRelayPartialReplyThenStall(t *testing.T) {
 					if _, err := rxReadRecord(b); err != nil {
 						return
 					}
-					_, _ = b.Write(rxServerHello[:n])
+					_, _ = b.Write(rxBareServerHello[:n])
 					<-stall
 				}()
 				return outbound.NewConn(a, &rxE2ENode{Direct: outbound.NewDirect(), name: "first"}), nil

@@ -141,13 +141,47 @@ func rxHandshakeRecords(typ byte, body []byte, size int) []byte {
 	return out
 }
 
+// rxTLS12Flight is a TLS 1.2 server's first flight in one record: ServerHello,
+// Certificate, ServerHelloDone.
+func rxTLS12Flight() []byte {
+	msg := []byte{rxHSServerHello, 0, 0, 38}
+	msg = append(msg, rxServerHelloBody(nil)...)
+	msg = append(msg, 0x0b, 0, 0, 3, 0, 0, 0) // Certificate: no certificates
+	msg = append(msg, 0x0e, 0, 0, 0)          // ServerHelloDone
+	rec := []byte{rxTLSHandshake, 0x03, 0x03, 0, byte(len(msg))}
+	return append(rec, msg...)
+}
+
+// rxHRR is a HelloRetryRequest (off: with its random's last byte changed).
+func rxHRR(off bool) []byte {
+	body := rxServerHelloBody([]byte{0, 43, 0, 2, 3, 4, 0, 51, 0, 2, 0, 0x1d})
+	copy(body[2:34], rxHRRRandom[:])
+	if off {
+		body[33] ^= 1
+	}
+	return rxHandshakeRecords(rxHSServerHello, body, 1<<14)
+}
+
+// rxPaddedServerHello is a TLS 1.3 ServerHello of about 1200 bytes: supported_versions
+// and an X25519MLKEM768 key share (1120 bytes).
+func rxPaddedServerHello() []byte {
+	share := make([]byte, 1120)
+	ext := []byte{0, 43, 0, 2, 3, 4}
+	ext = append(ext, 0, 51, byte((4+len(share))>>8), byte(4+len(share)), 0x11, 0xec, byte(len(share)>>8), byte(len(share)))
+	ext = append(ext, share...)
+	return rxHandshakeRecords(rxHSServerHello, rxServerHelloBody(ext), 1<<14)
+}
+
 func TestRXJudgeReply(t *testing.T) {
 	sh := rxHandshakeRecords(rxHSServerHello, rxServerHelloBody(nil), 1<<14)
-	require.Equal(t, rxServerHello, sh, "the tests' ServerHello is a valid one")
+	require.Equal(t, rxBareServerHello, sh, "the tests' ServerHello is a valid one")
 	withExt := rxHandshakeRecords(rxHSServerHello, rxServerHelloBody([]byte{0, 43, 0, 2, 3, 4}), 1<<14)
 	frag := rxHandshakeRecords(rxHSServerHello, rxServerHelloBody([]byte{0, 43, 0, 2, 3, 4}), 1)
 	badExt := rxHandshakeRecords(rxHSServerHello, append(rxServerHelloBody([]byte{0, 43, 0, 2, 3, 4}), 9), 1<<14)
 	shortExt := rxHandshakeRecords(rxHSServerHello, rxServerHelloBody([]byte{0, 43, 0, 9, 3, 4}), 1<<14)
+	sh12 := rxTLS12Flight()
+	hrr, hrrOff := rxHRR(false), rxHRR(true)
+	mlkem := rxPaddedServerHello()
 	for _, tc := range []struct {
 		name string
 		b    []byte
@@ -157,12 +191,21 @@ func TestRXJudgeReply(t *testing.T) {
 		{"the truncated reply of the review", []byte{0x16, 3, 3, 0, 0x50, 2}, rxReplyMore},
 		{"a header without its message", sh[:9], rxReplyMore},
 		{"all but one byte", sh[:len(sh)-1], rxReplyMore},
-		{"a ServerHello", sh, rxReplyValid},
-		{"with extensions", withExt, rxReplyValid},
-		{"one byte per record", frag, rxReplyValid},
+		{"a bare ServerHello is provisional (§15)", sh, rxReplyHello},
+		{"with extensions", withExt, rxReplyHello},
+		{"one byte per record", frag, rxReplyHello},
+		{"one byte per record, then a CCS", append(append([]byte(nil), frag...), rxCCS...), rxReplyValid},
 		{"one byte per record, in part", frag[:40], rxReplyMore},
 		{"more records after it", append(append([]byte(nil), sh...), 0x14, 3, 3, 0, 1, 1, 0x17, 3, 3, 0, 1, 0), rxReplyValid},
-		{"a HelloRetryRequest has the same type", rxHandshakeRecords(rxHSServerHello, rxServerHelloBody([]byte{0, 43, 0, 2, 3, 4}), 1<<14), rxReplyValid},
+		{"the next record's header", append(append([]byte(nil), sh...), 0x17, 3, 3, 0x10, 0), rxReplyValid},
+		{"part of the next record's header", append(append([]byte(nil), sh...), 0x14, 3, 3, 0), rxReplyHello},
+		{"a TLS 1.2 flight in its record", sh12, rxReplyValid},
+		{"a TLS 1.2 flight in its record, in part", sh12[:len(sh12)-1], rxReplyHello},
+		{"a TLS 1.2 flight, the ServerHello only", sh12[:5+42], rxReplyHello},
+		{"a HelloRetryRequest wins alone", hrr, rxReplyValid},
+		{"the HelloRetryRequest random's last byte off", hrrOff, rxReplyHello},
+		{"a ServerHello with a TLS 1.3 key share", mlkem, rxReplyHello},
+		{"a ServerHello with a TLS 1.3 key share, then a CCS", append(append([]byte(nil), mlkem...), rxCCS...), rxReplyValid},
 		{"an alert", rxAlert, rxReplyInvalid},
 		{"a certificate first", rxHandshakeRecords(0x0b, make([]byte, 40), 1<<14), rxReplyInvalid},
 		{"too short to be a ServerHello", rxHandshakeRecords(rxHSServerHello, make([]byte, 10), 1<<14), rxReplyInvalid},

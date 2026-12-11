@@ -16,8 +16,12 @@ package outboundgroup
 //
 // DialContext returns once one attempt connected (the dial-phase relay). If the
 // client's first bytes are a replayable TLS ClientHello (rx_tls.go), every attempt that
-// connects gets it, and the first valid reply (a ServerHello) wins; the others are
-// closed by the coordinator or, arriving late, by their own goroutine. Other first
+// connects gets it, and the first valid reply (a ServerHello and more of the server's
+// flight, rx_tls.go) wins; the others are closed by the coordinator or, arriving late,
+// by their own goroutine. A bare ServerHello is provisional (§15): nothing reaches the
+// client yet, and when nothing follows within its stall budget, clamp(2 x the time the
+// ServerHello took, 300 ms, 1 s) after the last byte, the attempt failed as one with no
+// reply (rxAtTimedOut) and the plan goes on. Other first
 // bytes keep the route that connected first. Until the winner is fixed, the client's
 // reads wait and its writes after the ClientHello are held; the winner's first bytes
 // are delivered once, in order, and only then can sing's copy unwrap the connection.
@@ -73,6 +77,25 @@ import (
 
 const rxReplyReadSize = 16 << 10 // pooled; only the bytes read are kept
 
+// A provisional ServerHello's stall budget (§15): how long the read waits after its last
+// byte for more of the flight, 2 x the time the ServerHello took (from the replay),
+// within these bounds.
+const (
+	rxStallMin = 300 * time.Millisecond
+	rxStallMax = 1000 * time.Millisecond
+)
+
+func rxStallBudget(took time.Duration) time.Duration {
+	t := 2 * took
+	if t < rxStallMin {
+		t = rxStallMin
+	}
+	if t > rxStallMax {
+		t = rxStallMax
+	}
+	return t
+}
+
 type rxRelayPhase uint8
 
 const (
@@ -121,9 +144,12 @@ type rxAttempt struct {
 	reply      []byte // the bytes it answered with, whole or in part
 	replyErr   error  // the error read together with (or right after) reply
 	registered bool
-	witEnd     time.Time // a witness: when it ends at the latest (the plan's deadline)
-	inline     bool      // served by the caller's own goroutine (the route that connected first)
-	handoff    bool      // an inline witness: its read is cut short and goes on in a goroutine of its own
+	witEnd     time.Time     // a witness: when it ends at the latest (the plan's deadline)
+	inline     bool          // served by the caller's own goroutine (the route that connected first)
+	handoff    bool          // an inline witness: its read is cut short and goes on in a goroutine of its own
+	stallFor   time.Duration // a provisional ServerHello (§15): its stall budget, once set
+	lastByte   time.Time     // a provisional ServerHello: when its last byte came
+	stalled    bool          // nothing came after its ServerHello within stallFor
 }
 
 // rxWaiter: the attempt waits for its node's first answer.
@@ -159,6 +185,7 @@ type rxRec struct {
 	connected bool
 	err       error
 	silent    bool // no valid reply within its own budget (the cue rule)
+	stalled   bool // nothing after its ServerHello within its stall budget (§15)
 }
 
 // rxWitnesses holds the evidence of a race won while losers were still dialing or
@@ -525,7 +552,7 @@ func (c *rxRelayConn) closedByCaller() bool {
 
 func (c *rxRelayConn) recLocked(a *rxAttempt) rxRec {
 	return rxRec{idx: a.idx, cand: a.cand, budget: a.budget, start: a.start, end: a.end,
-		state: a.state, connected: a.connected, err: a.err}
+		state: a.state, connected: a.connected, err: a.err, stalled: a.stalled}
 }
 
 // rxDescribe says why an attempt did not win.
@@ -538,6 +565,11 @@ func rxDescribe(r rxRec, at time.Time) string {
 		return fmt.Sprintf("closed before reply (%v)", r.err)
 	case rxAtInvalid:
 		return "answered without a handshake"
+	case rxAtTimedOut:
+		if r.stalled {
+			return fmt.Sprintf("stalled after its ServerHello (%v)", r.err)
+		}
+		fallthrough
 	default:
 		return fmt.Sprintf("no reply in %dms", at.Sub(r.start).Milliseconds())
 	}
@@ -683,6 +715,7 @@ func (c *rxRelayConn) service(a *rxAttempt, inline bool) {
 	c.mu.Unlock()
 
 	_ = conn.SetWriteDeadline(dl)
+	sent := time.Now()
 	_, err := conn.Write(hello)
 	var reply []byte
 	verdict := rxReplyMore
@@ -696,7 +729,7 @@ func (c *rxRelayConn) service(a *rxAttempt, inline bool) {
 		_ = conn.SetReadDeadline(dl)
 		a.state = rxAtReading
 		c.mu.Unlock()
-		reply, verdict, err = rxReadReply(conn, nil)
+		reply, verdict, err = rxReadReply(conn, nil, func() { c.onHello(a, conn, sent, dl) })
 	}
 
 	c.mu.Lock()
@@ -707,13 +740,13 @@ func (c *rxRelayConn) service(a *rxAttempt, inline bool) {
 		// may be pending on it then)
 		handoff := a.handoff
 		a.handoff = false
-		if handoff && verdict == rxReplyMore && rxIsTimeout(err) && time.Now().Before(a.witEnd) {
+		if handoff && verdict.pending() && rxIsTimeout(err) && time.Now().Before(a.witEnd) {
 			c.mu.Unlock()
 			go c.witnessRead(a, reply)
 			return
 		}
 		c.mu.Unlock()
-		c.witnessDone(a, verdict == rxReplyMore, err)
+		c.witnessDone(a, verdict.pending(), err)
 		return
 	}
 	if a.state != rxAtReplaying && a.state != rxAtReading {
@@ -726,8 +759,12 @@ func (c *rxRelayConn) service(a *rxAttempt, inline bool) {
 	case verdict == rxReplyValid && c.phase == rxRlArmed:
 		a.reply, a.replyErr = reply, err
 		post = c.commitLocked(a, rxCommitValid, now)
-	case verdict != rxReplyMore:
+	case !verdict.pending():
 		a.state, a.reply, a.replyErr, a.end = rxAtInvalid, reply, err, now
+		post = c.endedLocked(a, now)
+	case verdict == rxReplyHello && rxIsTimeout(err): // a stall (§15): as no reply, none of it passed on
+		a.err = fmt.Errorf("nothing for %dms: %w", now.Sub(a.lastByte).Milliseconds(), err)
+		a.end, a.state, a.stalled = now, rxAtTimedOut, true
 		post = c.endedLocked(a, now)
 	default: // no whole reply: a failure; the part that came is kept for §12.3
 		a.err, a.end, a.state, a.reply = err, now, rxAtFailed, reply
@@ -746,15 +783,37 @@ func (c *rxRelayConn) witnessRead(a *rxAttempt, have []byte) {
 	conn, end := a.conn, a.witEnd
 	c.mu.Unlock()
 	_ = conn.SetReadDeadline(end)
-	_, verdict, err := rxReadReply(conn, have)
-	c.witnessDone(a, verdict == rxReplyMore, err)
+	_, verdict, err := rxReadReply(conn, have, nil)
+	c.witnessDone(a, verdict.pending(), err)
+}
+
+// onHello: a's reply is a provisional ServerHello so far (§15). Its read now ends at the
+// stall budget after this last byte, within the plan's deadline dl. A witness reads on to
+// the deadline its commit gave it.
+func (c *rxRelayConn) onHello(a *rxAttempt, conn C.Conn, sent, dl time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if a.state != rxAtReading {
+		return
+	}
+	now := time.Now()
+	if a.stallFor == 0 {
+		a.stallFor = rxStallBudget(now.Sub(sent))
+	}
+	a.lastByte = now
+	at := now.Add(a.stallFor)
+	if at.After(dl) {
+		at = dl
+	}
+	_ = conn.SetReadDeadline(at)
 }
 
 // rxReadReply reads, after the bytes in have, until the first reply can be judged
 // (rxJudgeReply) or the connection ends (its deadline is the plan's). It keeps exactly
 // the bytes read, and the error that ended the reading, which the client gets after the
-// bytes.
-func rxReadReply(conn net.Conn, have0 []byte) ([]byte, rxReplyVerdict, error) {
+// bytes. onHello (if set) runs after each read that leaves a provisional ServerHello; a
+// provisional one that fills the buffer wins.
+func rxReadReply(conn net.Conn, have0 []byte, onHello func()) ([]byte, rxReplyVerdict, error) {
 	b := buf.NewSize(rxReplyReadSize)
 	defer b.Release()
 	p := b.FreeBytes()
@@ -764,9 +823,13 @@ func rxReadReply(conn net.Conn, have0 []byte) ([]byte, rxReplyVerdict, error) {
 		verdict = rxJudgeReply(p[:have])
 	}
 	var err error
-	for verdict == rxReplyMore && err == nil {
-		if have == len(p) { // no ServerHello is this big
-			verdict = rxReplyInvalid
+	for verdict.pending() && err == nil {
+		if have == len(p) {
+			if verdict == rxReplyHello {
+				verdict = rxReplyValid // a ServerHello, and more of its record than the buffer holds
+			} else {
+				verdict = rxReplyInvalid // no ServerHello is this big
+			}
 			break
 		}
 		var n int
@@ -774,6 +837,9 @@ func rxReadReply(conn net.Conn, have0 []byte) ([]byte, rxReplyVerdict, error) {
 		have += n
 		if n > 0 {
 			verdict = rxJudgeReply(p[:have])
+			if verdict == rxReplyHello && onHello != nil {
+				onHello()
+			}
 		}
 	}
 	if have == 0 {

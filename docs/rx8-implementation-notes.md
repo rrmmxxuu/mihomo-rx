@@ -843,3 +843,61 @@ observe 调用 `sweepCarriedLocked`：超过 `rxCarryMaxAge` 的未接收成员�
 - 实验室未跑（由协调方负责）。真实 Snell 服务端加完整接力时，第 1 项缺陷的发生频率只按评审的辅助复现推断。
 - 冷测"只因常规测速失败"的后位成员会多一些探测：每次检查最多每个后位一个冷探测，检查本身最多每 10 s 一次。
 - configMux 写锁内的退役和交接时长与成员数成正比（复制值），没有在大配置上测过。
+
+## 15. 只有 ServerHello 不算赢（rx8-widespread，第 1 层）
+
+### 问题
+
+pmtu-blackhole 实验中，rx8e 有 727/3034 次失败，rx8/rx8d 是 0。差别在 url-test 内层选到的节点（-6 → -5），不在代码。甲骨文-1/-5 是 VLESS Reality + xtls-rprx-vision 节点。Vision 对前几帧做填充，所以填充过的 ServerHello 有时能通过 MTU 1300，证书那一段 flight 却总是过不去。旧代码在 ServerHello 完整、能解析时就提交。提交之后没有证据、没有回避、没有线索，客户端只能等到超时。
+
+### 规则（rx_tls.go `rxJudgeReply`，rx_relay.go `service`/`rxReadReply`/`onHello`）
+
+- ServerHello 完整、能解析、不是 HRR，但后面还没有更多数据时，判为新结论 `rxReplyHello`（暂定）。这时不提交，也不向客户端转发任何字节。
+- **赢**：
+  - ServerHello 所在记录之后，又收到一个完整的记录头（5 字节；类型不限，CCS、加密记录或握手记录都算）；
+  - 或者 ServerHello 所在记录里后面还有握手消息（TLS 1.2 常把 ServerHello、Certificate……、ServerHelloDone 放进同一条记录），并且这条记录已经收完整。
+
+  满足任一条件后，缓冲的字节照常转发并提交。
+- **HRR**（random 等于 RFC 8446 4.1.3 的固定值）：和以前一样，单独一个就赢。服务器收到 HRR 后要等客户端发新的 ClientHello。
+- **停顿**：暂定之后，每次读到新字节，读期限就改为"现在 + 停顿预算"，但不超过计划截止时间。期限到了还没有更多数据，就算停顿：
+  - 状态记为 `rxAtTimedOut`，`stalled=true`；
+  - 错误写成 "nothing for Nms: i/o timeout"；
+  - 回复不保留，停顿路由的字节一个都不会到客户端；
+  - 计划继续：没有后面的尝试在跑，就马上开始下一个。
+
+  停顿和"没有回复"一样处理：胜者公平（开始不早于它，并在它的预算内回答）时，它是证据（按目标回避，以及内层 `chargeIf`），同时也是线索。中继日志写成 "stalled after its ServerHello (…)"。
+- **停顿预算**：`rxStallBudget` = clamp(2 × 这次 ServerHello 用的时间, 300 ms, 1000 ms)。ServerHello 用的时间从重放 ClientHello 的写入开始算，到 ServerHello 完整为止。这是这条路由对这个目标的实测往返时间。如果代理是在第一次写入时才连目标，这个时间还包括代理连目标的时间，所以预算偏宽。没有改用 url-test 的中位延迟：它不是这个目标的路径。常量：`rxStallMin` = 300 ms，`rxStallMax` = 1 s。
+- **缓冲上限**：`rxReplyReadSize` = 16 KiB。暂定时缓冲已满（ServerHello 所在记录比缓冲还大，记录最多 18 KiB），算赢。不是暂定时缓冲满，和以前一样算无效。
+- **期限竞争**：`onHello` 在 `c.mu` 内设读期限，而且只在状态是 `rxAtReading` 时设。提交在同一把锁内给输家设交接或见证期限，所以停顿期限不会盖掉交接期限。见证不用停顿预算：暂定的见证一直读到 witEnd，到时候还没有更多数据就算被证明。交接时，暂定和 `rxReplyMore` 一样可以续读（`verdict.pending()`）。EOF 和其他错误仍然是最终结果（§14 第 1 项）。
+- **不变**：
+  - 非 TLS 的第一个回复；
+  - ServerHello 之后 EOF 或其他错误：和以前的部分回复一样，算失败，回复保留给 §12.3；
+  - 计划截止时间。所有路由都暂定后停顿或失败时，给出原来的 "all failed" 错误。
+
+### 测试（rx_hello_test.go，rx_review2_test.go TestRXJudgeReply）
+
+- 夹具：`rxServerHello` 现在是 ServerHello + CCS，一次写出。`rxBareServerHello` 是原来的单独 ServerHello。原有测试读的就是 `len(rxServerHello)` 字节，所以 12-10 回放和 blip 的代码和期望都没有改。
+- TestRXRelayServerHelloThenStall：首路由发完整 ServerHello 后停住，不发 EOF；第二路由回完整 flight。
+  - 分两种首路由：单独 ServerHello；带 X25519MLKEM768 key share、约 1200 字节的 ServerHello（pmtu 形状）。每种都跑 TCP 和管道。
+  - 检查：客户端只收到第二路由的字节；链是 second；用时不到 800 ms，而且不少于 300 ms（推进计划的是停顿，不是 1 s 的 T0）；首路由按目标被回避；日志有 "stalled after its ServerHello"。
+- TestRXRelayServerHelloThenStallRaced（goroutine 路径）：a0 无回复，a1 在 T0 开始，暂定后停顿；a2 在 a1 停顿时开始（约 450 ms），不等自己的槽位（1150 ms）。
+- TestRXRelayServerHelloFollowUp，各变体：
+
+| 变体 | 结果 |
+|---|---|
+| ServerHello 和 CCS 分开，相隔 20 ms | 首路由赢 |
+| ServerHello 之后，下一条记录 600 ms 后才到 | 停顿，第二路由赢 |
+| 单独一个 HRR | 首路由赢（不变） |
+| TLS 1.2 简略握手（ServerHello，10 ms 后 CCS + Finished） | 首路由赢 |
+| TLS 1.2 完整 flight 在一条记录里 | 首路由赢 |
+| 这条记录只到一部分 | 停顿 |
+| 缓冲满时记录还没收完 | 首路由赢 |
+
+- TestRXRelayServerHelloNoAddedLatency：从服务端写到客户端读完，30 次的中位数。本分支约 5 µs，c4d8ec81 约 5 µs，增加的延迟约等于 0。
+- c4d8ec81 上（同样的测试文件，再加一个只补名字的 shim）：ThenStall 4 个子测试、Raced、"下一条记录在预算之后"、"记录只到一部分"、TestRXJudgeReply 都失败。HRR、TLS 1.2 完整和简略、分开到达、缓冲上限这几个本来就会赢，在旧代码上也通过。
+
+### 未验证 / 疑点
+
+- 实验室未跑。
+- 丢包时的误判：如果 ServerHello 后面那个段丢了，恢复时间（RTO 最小 200 ms 再加 RTT）可能超过 300 ms 的下限。这时一次健康的握手会被判成停顿。它会被重试；如果胜者公平，它还会被归责。目前只按预算推断，没有测过丢包率。
+- 一条 TLS 1.2 记录收到一半就停：会被正确判成停顿。但如果 ServerHello 后面那条记录的头到了、内容停了，仍然算赢，客户端照旧超时。第 1 层只看 ServerHello 后面是否紧跟着更多数据。

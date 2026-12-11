@@ -10,11 +10,17 @@ package outboundgroup
 // A ClientHello is replayed only when its last record ends exactly where the message
 // ends (nothing else rides along), and its extensions end exactly where its body ends.
 //
-// A reply wins only with a whole ServerHello (a HelloRetryRequest has the same message
-// type): its handshake message collected from handshake records (one or several), at
-// most rxServerHelloMax bytes, that parses. A reply that stops before (the route closes,
-// the plan's deadline passes) is a failure. An alert or any other byte is not a win and
-// not evidence against anyone.
+// A reply wins only with a whole ServerHello: its handshake message collected from
+// handshake records (one or several), at most rxServerHelloMax bytes, that parses, and
+// then more of the server's flight (§15): a further record header after the record the
+// ServerHello ends in, or, when that record carries more handshake messages after it
+// (TLS 1.2 may put its whole flight in one record), that record complete. A bare
+// ServerHello is provisional (rxReplyHello): every server sends more right after it (a
+// TLS 1.3 server its CCS or encrypted flight, a TLS 1.2 one its Certificate... or, when
+// it resumes, CCS and Finished), except after a HelloRetryRequest, which wins alone. A
+// reply that stops before (the route closes, the plan's deadline passes, or nothing
+// follows a provisional ServerHello within its stall budget) is a failure. An alert or
+// any other byte is not a win and not evidence against anyone.
 
 const (
 	rxTLSHandshake   = 0x16
@@ -193,12 +199,24 @@ type rxReplyVerdict uint8
 
 const (
 	rxReplyMore    rxReplyVerdict = iota // a ServerHello so far: more bytes are needed
-	rxReplyValid                         // a whole ServerHello (or HelloRetryRequest)
+	rxReplyValid                         // a whole ServerHello and more of the flight, or a HelloRetryRequest
 	rxReplyInvalid                       // anything else: an alert, not TLS, malformed
+	rxReplyHello                         // a whole ServerHello, nothing after it yet: provisional (§15)
 )
 
+// pending reports whether the reply is still undecided: no win, no answer yet.
+func (v rxReplyVerdict) pending() bool { return v == rxReplyMore || v == rxReplyHello }
+
+// rxHRRRandom is the random of a HelloRetryRequest (RFC 8446 4.1.3): SHA-256 of
+// "HelloRetryRequest".
+var rxHRRRandom = [32]byte{
+	0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+	0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
+}
+
 // rxJudgeReply looks at a server's first bytes: a ServerHello, collected from handshake
-// records, wins once it is whole and parses.
+// records, wins once it is whole, parses and more of the server's flight came after it
+// (see the file comment); a whole one with nothing after it yet is rxReplyHello.
 func rxJudgeReply(b []byte) rxReplyVerdict {
 	var hs [4]byte // the handshake header, once collected
 	got := 0       // handshake bytes seen so far
@@ -221,7 +239,7 @@ func rxJudgeReply(b []byte) rxReplyVerdict {
 		if len(rec) > rl {
 			rec = rec[:rl]
 		}
-		for _, x := range rec {
+		for i, x := range rec {
 			if got < 4 {
 				hs[got] = x
 				got++
@@ -244,7 +262,19 @@ func rxJudgeReply(b []byte) rxReplyVerdict {
 				if !rxServerHelloParses(body) {
 					return rxReplyInvalid
 				}
-				return rxReplyValid
+				if [32]byte(body[2:34]) == rxHRRRandom { // the client sends a new ClientHello first
+					return rxReplyValid
+				}
+				if i+1 < rl { // more handshake messages in its record: won once it is whole
+					if len(rec) == rl {
+						return rxReplyValid
+					}
+					return rxReplyHello
+				}
+				if len(b)-(off+5+rl) >= 5 { // the next record's header
+					return rxReplyValid
+				}
+				return rxReplyHello
 			}
 		}
 		if len(rec) < rl {

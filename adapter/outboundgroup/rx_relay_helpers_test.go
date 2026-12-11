@@ -54,10 +54,17 @@ func rxClientHello(early bool, pad int) []byte {
 	return append(rec, hs...)
 }
 
-// rxServerHello is a server's first record: a minimal ServerHello (TLS 1.2 framing,
-// no extensions).
-var rxServerHello = append([]byte{rxTLSHandshake, 0x03, 0x03, 0x00, 42, rxHSServerHello, 0, 0, 38, 0x03, 0x03},
+// rxBareServerHello is a server's first record: a minimal ServerHello (TLS 1.2 framing,
+// no extensions). Alone it is only provisional (§15).
+var rxBareServerHello = append([]byte{rxTLSHandshake, 0x03, 0x03, 0x00, 42, rxHSServerHello, 0, 0, 38, 0x03, 0x03},
 	append(make([]byte, 32), 0, 0x13, 0x01, 0)...)
+
+// rxCCS is a ChangeCipherSpec record: what a TLS 1.3 server sends right after its
+// ServerHello in middlebox compatibility mode, and a resuming TLS 1.2 one too.
+var rxCCS = []byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01}
+
+// rxServerHello is a server's first write, which wins: its ServerHello and a CCS.
+var rxServerHello = append(append([]byte(nil), rxBareServerHello...), rxCCS...)
 
 // rxAlert is a plaintext fatal alert (handshake_failure).
 var rxAlert = []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28}

@@ -3,16 +3,20 @@ package rxstall
 // rx8k (layer 2 acting): tunnel/statistic runs the live detector and adapter/outboundgroup
 // acts on its aggregates; statistic cannot import outboundgroup (a cycle), so they meet
 // here. The sampler delivers aggregates to the sink and publishes the connections
-// unanswered at its last sweep; the sink and Pending are read from other goroutines.
+// unanswered at its last sweep; the sink and Pending are read from other goroutines. In
+// act mode the sampler also sets the closer: a degrade closes its member's connections
+// unanswered right now (CloseUnanswered).
 
 import (
+	"sort"
 	"sync"
 )
 
 var hub struct {
 	mu      sync.RWMutex
 	sink    func(Event)
-	pending map[Pair][]string
+	pending map[Pair]*Waiting
+	closer  func(id string, down int64) bool
 }
 
 // SetSink sets the receiver of delivered events (nil: none).
@@ -33,8 +37,8 @@ func Deliver(e Event) {
 }
 
 // Publish replaces the readable snapshot (Detector.Pending, nil: none). The map is kept,
-// not copied: the caller hands it over.
-func Publish(w map[Pair][]string) {
+// not copied: the caller hands it over, nobody changes it after.
+func Publish(w map[Pair]*Waiting) {
 	hub.mu.Lock()
 	hub.pending = w
 	hub.mu.Unlock()
@@ -44,5 +48,39 @@ func Publish(w map[Pair][]string) {
 func Pending(p Pair) []string {
 	hub.mu.RLock()
 	defer hub.mu.RUnlock()
-	return append([]string(nil), hub.pending[p]...)
+	if w := hub.pending[p]; w != nil {
+		return append([]string(nil), w.Targets...)
+	}
+	return nil
+}
+
+// SetCloser sets what closes a connection by ID, if its download count is still down; it
+// reports whether it closed it (nil: nothing is closed).
+func SetCloser(f func(id string, down int64) bool) {
+	hub.mu.Lock()
+	hub.closer = f
+	hub.mu.Unlock()
+}
+
+// CloseUnanswered closes the connections of pair p unanswered at the last sweep and still
+// without an answer; it returns how many it closed and their distinct targets, sorted.
+// The closer is called without the hub's lock. A connection closed already is not
+// closed, nor counted, again.
+func CloseUnanswered(p Pair) (n int, targets []string) {
+	hub.mu.RLock()
+	f, w := hub.closer, hub.pending[p]
+	hub.mu.RUnlock()
+	if f == nil || w == nil {
+		return 0, nil
+	}
+	for _, c := range w.Conns {
+		if !f(c.ID, c.Down) {
+			continue
+		}
+		n++
+		if i := sort.SearchStrings(targets, c.Target); i == len(targets) || targets[i] != c.Target {
+			targets = append(targets[:i], append([]string{c.Target}, targets[i:]...)...)
+		}
+	}
+	return n, targets
 }

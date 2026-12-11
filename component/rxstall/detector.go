@@ -208,12 +208,25 @@ func pairs(chains []string) []Pair {
 	return out
 }
 
-// Pending lists per pair the distinct target keys, sorted, of the connections unanswered
-// right now: reported Unanswered, no answer since, still open, the host not known-slow
-// at now; nil when there are none.
-func (d *Detector) Pending(now time.Time) map[Pair][]string {
-	var w map[Pair][]string
-	for _, st := range d.conns {
+// Waiting is one pair's part of Pending.
+type Waiting struct {
+	Targets []string // distinct target keys, sorted
+	Conns   []Conn   // by ID
+}
+
+// Conn is a connection unanswered right now: its target key and its download count at
+// the sweep (rx8k: a degrade closes it only if it has received nothing since).
+type Conn struct {
+	ID, Target string
+	Down       int64
+}
+
+// Pending lists per pair the connections unanswered right now, and their distinct target
+// keys: reported Unanswered, no answer since, still open, the host not known-slow at now;
+// nil when there are none.
+func (d *Detector) Pending(now time.Time) map[Pair]*Waiting {
+	var w map[Pair]*Waiting
+	for id, st := range d.conns {
 		if !st.pending || !st.emitted { // first: most connections, and cheap
 			continue
 		}
@@ -222,13 +235,22 @@ func (d *Detector) Pending(now time.Time) map[Pair][]string {
 			continue
 		}
 		if w == nil {
-			w = map[Pair][]string{}
+			w = map[Pair]*Waiting{}
 		}
 		for _, p := range pairs(st.chains) {
-			if i := sort.SearchStrings(w[p], key); i == len(w[p]) || w[p][i] != key {
-				w[p] = append(w[p][:i], append([]string{key}, w[p][i:]...)...)
+			pw := w[p]
+			if pw == nil {
+				pw = &Waiting{}
+				w[p] = pw
 			}
+			if i := sort.SearchStrings(pw.Targets, key); i == len(pw.Targets) || pw.Targets[i] != key {
+				pw.Targets = append(pw.Targets[:i], append([]string{key}, pw.Targets[i:]...)...)
+			}
+			pw.Conns = append(pw.Conns, Conn{ID: id, Target: key, Down: st.prevDown})
 		}
+	}
+	for _, pw := range w {
+		sort.Slice(pw.Conns, func(i, j int) bool { return pw.Conns[i].ID < pw.Conns[j].ID })
 	}
 	return w
 }

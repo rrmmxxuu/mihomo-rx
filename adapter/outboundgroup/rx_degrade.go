@@ -1072,7 +1072,8 @@ func (s *rxFb) verify(m C.Proxy, id, gen, cg uint64, why string, rescuer C.Proxy
 	s.degradeNowLocked(m, ms, why, detail, now)
 }
 
-// degradeNowLocked degrades ms (s.mu held; it unlocks) and tells its waiting connections.
+// degradeNowLocked degrades ms (s.mu held; it unlocks), tells its waiting connections and
+// closes its connections unanswered right now (rx_stall.go).
 func (s *rxFb) degradeNowLocked(m C.Proxy, ms *rxMember, why, detail string, now time.Time) {
 	s.degradeLocked(ms, now)
 	waiting := make([]*rxAttempt, 0, len(s.waiting[m.Name()]))
@@ -1095,6 +1096,7 @@ func (s *rxFb) degradeNowLocked(m C.Proxy, ms *rxMember, why, detail string, now
 	}
 	log.Infoln("[SmartLite] %s: %s degraded (%s, %s), back in %ds at the earliest%s",
 		s.f.Name(), m.Name(), why, detail, int(hold.Seconds()), backoff)
+	s.closeUnanswered(m)
 	if startSched {
 		go s.schedule()
 	}

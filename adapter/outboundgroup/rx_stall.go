@@ -12,6 +12,11 @@ package outboundgroup
 //
 // Guard: aggregates of two members of one group within the detector's window are a local
 // or ISP problem (everything stalls): the group's widespread cooldown, nobody blamed.
+//
+// Closing (design §2.5): a degrade of M, whatever its cause, closes the connections
+// through (M, F) unanswered at the detector's last sweep and still without an answer, so
+// that their applications retry now, on the next member; a degrade moves only new
+// connections. Nothing else closes: not an avoidance, a verification, a transient.
 
 import (
 	"strings"
@@ -107,4 +112,20 @@ func (s *rxFb) stalling(name string) []string {
 		return ts
 	}
 	return nil
+}
+
+// closeUnanswered closes member m's connections unanswered right now (m just degraded;
+// no lock held). Without the sampler's closer (shadow, off) nothing is closed.
+func (s *rxFb) closeUnanswered(m C.Proxy) {
+	if n, ts := rxstall.CloseUnanswered(rxstall.Pair{Member: m.Name(), Group: s.f.Name()}); n > 0 {
+		log.Infoln("[SmartLite] %s: closed %d unanswered connection(s) through %s (%s)", s.f.Name(), n, m.Name(), rxCapList(ts, 5))
+	}
+}
+
+// rxCapList joins ts, n of them at most.
+func rxCapList(ts []string, n int) string {
+	if len(ts) > n {
+		return strings.Join(ts[:n], ", ") + ", …"
+	}
+	return strings.Join(ts, ", ")
 }

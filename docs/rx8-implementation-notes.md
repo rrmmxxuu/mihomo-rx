@@ -1050,7 +1050,7 @@ PMTU 黑洞和代理冻结的症状是：连接已经过了握手，发出新请
 
 ## 20. 第 2 层卡顿检测接上动作（rx8k）
 
-依据：`docs/rx8-layer2-action-design.md` §2.1–2.4、§3、§4、§6（用户 2026-12-11 已拍板）。§2.5（主动断开卡住的连接）不在本次范围。
+依据：`docs/rx8-layer2-action-design.md` §2.1–2.4、§3、§4、§6（用户 2026-12-11 已拍板）。§2.5（主动断开卡住的连接）起初不在范围内，用户 2026-12-12 同意放进这一版，见下面"降级时断开此刻未回答的连接"。
 
 ### 问题
 
@@ -1169,6 +1169,61 @@ PMTU 黑洞和代理冻结的症状是：连接已经过了握手，发出新请
 
 "此刻"变异起初没有被抓到：实验室那种情形里，晚回答同时会把主机标成 known-slow（1 h），known-slow 本来就被排除，所以晚回答的测试分不出是哪一条起作用。加了 `TestRXStallPendingIsCurrent`（及时回答；关掉 known-slow 学习后的晚回答）才把"此刻"单独固定下来。
 
+### 降级时断开此刻未回答的连接（第四个提交，设计 §2.5）
+
+问题：实验室 pmtu-vision（`results/*pmtu-vision-rx8k-p-r2`）里 甲骨文 在 +18 s 降级，但直到故障结束每 30 s 仍有 30–60 个失败，大多是降级之前经 甲骨文 打开的 HTTP/2 和 keep-alive 连接上的请求。降级只让新连接换成员，已经打开的连接继续挂在坏的成员上，直到应用自己超时。
+
+改动：
+- **触发只有一个**：rx fallback F 的成员 M 变成降级的那一刻（`degradeNowLocked`，验证里直接降级和确认降级都走这里；原因不限：中继证据、卡顿聚合、测速失败后的验证）。放锁之后，在降级那行 Info 之后调用 `closeUnanswered(M)`。回避、验证、确认挂起、transient、refuted、重载延续（rx_carry 复制状态，不是新的降级）都不断开。
+- **断开哪些**：链上含 (M, F) 这一对、并且**此刻仍未回答**的连接，判定与 `Pending` 相同（报过 unanswered、之后没有回包、还开着、主机此刻不是 known-slow）。空闲连接（没发请求）、正在收数据的连接、别的成员的连接都不在其中。快照最多晚一次扫描（1 s），所以关闭时再核对一次：连接的下载计数仍等于那次扫描时的值才关，扫描之后收到过数据的不关。
+- **检测器**：`Detector.Pending(now)` 改为返回 `map[Pair]*Waiting`，`Waiting{Targets, Conns}`，`Conn{ID, Target, Down}`（Down 是那次扫描时的下载计数），Conns 按 ID 排序；同一遍循环里顺带记下，不另扫一遍。`rxstall.Pending(pair)` 仍只返回目标（确认门用），接口不变。
+- **经 hub 关闭，不直接 import statistic**：outboundgroup 已经经 tunnel 间接依赖 statistic，直接 import 不会成环。仍选择经 hub：(1) "扫描之后没收到数据"要读 tracker 的计数，这属于 statistic；(2) 只有 act 模式的采样器注册 closer（`rxstall.SetCloser(m.rxStallClose)`，停止时清掉），shadow/off 既不 publish 也没有 closer，结构上就不会断开；(3) outboundgroup 的测试不能往 `DefaultManager` 里放假连接（它的真实采样器每秒在扫，会覆盖测试发布的快照），经 hub 可以注入假的 closer。`rxstall.CloseUnanswered(pair)` 在 hub 的读锁下取 closer 和这一对的连接，放锁后逐条调用 closer，返回关闭的条数和这些连接的不同目标（排序）。
+- **statistic 的 closer**（`Manager.rxStallClose(id, down)`）：`Get(id)`，下载计数不等于 down 就不关；然后 `LoadAndDelete(id)` 抢到才 `Close()`。所以同一条连接被关两次（嵌套链上两层组一起降级、两个组同时降级）只有一个调用方真正关它、计数一次；第二次 `Get` 找不到。`Close()` 是 mihomo 自己的 tracker 关闭路径（与面板上"断开连接"相同）；rx 的中继和 failover 连接 Close 时先置 closed，之后的读错误不记为成员的失败。
+- 日志（Info，每次降级最多一行，没断开任何连接就不写）：`[SmartLite] fb: closed 2 unanswered connection(s) through m1 (t011.lab, t012.lab)`，目标最多列 5 个，多了以 `, …` 结尾。
+
+测试：
+
+| 测试 | 内容 |
+|---|---|
+| rxstall `TestRXStallPendingConns` | Conns 按 ID、带目标和扫描时的下载计数；空闲、收数据中的不列；嵌套链两个键都列；晚回答后去掉 |
+| rxstall `TestRXStallHubClose` | 没有 closer 不关；只关这一对的；closer 不关的（已关、扫描后收到数据）不计；目标去重排序；第二次 0；没有快照 0 |
+| statistic `TestStallActClosesUnanswered` | act：经 manager 关掉 (node, fb) 的两条未回答；另一成员的、空闲的、扫描后收到数据的不关；第二次 0，每条只 Close 一次 |
+| statistic `TestStallShadowClosesNothing` | shadow、off 不注册 closer（hub 里有快照也不关）；act 停止后 closer 清掉 |
+| statistic `TestStallCloseClaimsOnce` | Close 还没把它移出 manager 的那一刻两个调用方：只关一次 |
+| `TestRXStallDegradeClosesUnanswered` | 真检测器（`rxStallLab`）+ 假 closer：聚合 → 回避、验证、确认挂起时一条都不关；确认降级后恰好关 m1 的 t011、t012，不关 m2（control）的 t031、m1 收数据中的 t021、m1 空闲的 t023；一行 Info；下一次扫描后快照里没有了 |
+| `TestRXStallDegradeAtVerifyCloses` | 没有确认门、验证时直接降级：同样关 |
+| `TestRXStallDegradeOtherCauseCloses` | 不是卡顿证据，而是测速失败的线索导致降级：同样关此刻未回答的 |
+| `TestRXStallNoDegradeClosesNothing`（反例） | control 自己卡（refuted）：m1 的连接仍挂着，不关；一个目标晚回答、只剩一个目标（transient）：t011 仍挂着，不关 |
+| `TestRXStallShadowDegradeClosesNothing`（反例） | 没有 closer、没有快照：降级，不关，没有 closed 那一行 |
+| `TestRXStallClosedTargetsCapped` | 目标列表最多 5 个 |
+
+`rxStallLab` 加了两个字段（`flowing`：每次扫描都收到数据的主机；`closed`：假 closer 关掉的，之后的扫描里消失），原有测试不用它们，不受影响。
+
+红 → 绿：rxstall 的新测试先编译失败（没有 `Waiting`/`CloseUnanswered`）；statistic 的 act 测试在没有注册 closer 时失败（关了 0 条）；outboundgroup 的三个正向测试在降级不调用 `closeUnanswered` 时失败（关了 0 条、没有日志），反例此时通过；接上后全部通过。
+
+变异检查（逐一改动、跑测试、按 sha256 恢复）：
+
+| 变异 | 失败的测试 |
+|---|---|
+| 回避时也断开（`stalled` 里调用 `closeUnanswered`） | DegradeClosesUnanswered（确认前就关了）、NoDegradeClosesNothing |
+| 确认不论结果都断开（`runConfirm` 的 switch 前 defer） | NoDegradeClosesNothing |
+| 去掉按对过滤（hub 关快照里所有对的连接） | DegradeClosesUnanswered、DegradeAtVerifyCloses；rxstall HubClose |
+| 去掉"此刻未回答"过滤（`Pending` 列出所有连接） | DegradeClosesUnanswered、DegradeAtVerifyCloses、DegradeOtherCauseCloses |
+| closer 不核对扫描后的下载计数 | statistic ActClosesUnanswered |
+| shadow 也注册 closer | statistic ShadowClosesNothing |
+| closer 不先 `LoadAndDelete` | statistic CloseClaimsOnce（顺序调用时 Close 自己会移出 manager，抓不到；加了这个测试才抓到） |
+
+开销：`BenchmarkPending2000`，2000 条连接、没有未回答：约 10.6 µs、0 分配（改前 10.5 µs）；20 条未回答：17.3 µs、64 次分配、8.4 KB（改前 15.5 µs、44 次、2.8 KB）。`Step` 约 38 µs，不变。只有有未回答时才多分配。
+
+复杂度：生产代码净增约 81 行（不计注释和空行：新增 91，删除 10）。
+
+未验证 / 疑点：
+- 没有在实验室跑：关掉以后应用是否马上重试、重试是否走到下一个成员、pmtu-vision 降级后的失败数下降多少，都要实验室验证。
+- 关掉的是此刻未回答的连接，同一连接上其他已经完成的流（HTTP/2 多路复用）一起断。按设计，未回答本身就说明这条连接已经坏了。
+- 扫描后到关闭之间只核对下载计数；核对和 `Close()` 之间极短的窗口里到达的数据无法排除。
+- 降级发生在快照之后、成员上新发的请求还没到 TU 的，不在快照里，不会被关（它们按原来的方式等应用超时）。
+- closer 在降级的 goroutine 上同步执行（验证 worker 或确认），`Close()` 慢会拖慢它；没测过。
+
 ### 回放
 
 | trace | 范围 | rx8j | rx8k |
@@ -1176,7 +1231,9 @@ PMTU 黑洞和代理冻结的症状是：连接已经过了握手，发出新请
 | 工作站 ws-since1849 | 18:49–22:26，13041 次扫描，unanswered 3（known-slow 1） | 0 | 0（报告逐字相同） |
 | 路由器 router-20261211-1232，冻结的前 37000 行 | 12:32–23:09，36380 次扫描，unanswered 511（known-slow 427） | 0 | 0（报告逐字相同） |
 
-路由器的文件还在增长，所以冻结了一份前缀，两版在同一份上比较（rx8j 版是临时拷贝 HEAD 的 detector.go 跑的）。分键改变只会影响达到阈值的键；两份 trace 上非 known-slow 的 unanswered 很少（2 条、84 条），没有任何键达到阈值，所以计数不变。这只说明没有新增误报，不说明能抓到真故障。
+路由器的文件还在增长，所以冻结了一份前缀，两版在同一份上比较（rx8j 版是临时拷贝 HEAD 的 detector.go 跑的）。
+
+第四个提交（降级时断开）：工作站 ws-20261211-1223 同样还在增长，冻结一份（去掉最后一行，46302 行，12-11 12:23 – 12-12 01:15，46301 次扫描），1df2e67d 与本提交的报告逐字相同：unanswered 326（known-slow 308）、late-answer 241、closed-unanswered 85、closed-after-short-reply 393、aggregate 0。回放只走 `Step`，不调 `Pending`，所以这只说明聚合没变。分键改变只会影响达到阈值的键；两份 trace 上非 known-slow 的 unanswered 很少（2 条、84 条），没有任何键达到阈值，所以计数不变。这只说明没有新增误报，不说明能抓到真故障。
 
 ### 复杂度
 

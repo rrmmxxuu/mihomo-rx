@@ -3,8 +3,9 @@ package statistic
 // mihomo-rx (rx8h): stall detector. Once a second it reads the byte counters the trackers
 // already keep (no change to Read/Write) and feeds them to component/rxstall, the same code
 // the offline replay runs on recorded traces. rx8k: in act mode (the default) it also
-// delivers aggregates to rxstall's sink (adapter/outboundgroup) and publishes the
-// connections unanswered at each sweep.
+// delivers aggregates to rxstall's sink (adapter/outboundgroup), publishes the
+// connections unanswered at each sweep, and is the hub's closer: a degrade closes its
+// member's connections unanswered right now.
 
 import (
 	"fmt"
@@ -51,6 +52,9 @@ func rxStallStart(m *Manager, mode string, interval time.Duration, out rxStallLo
 		return func() {}
 	}
 	s := &rxStallSampler{m: m, det: rxstall.New(rxstall.DefaultParams()), log: rxStallLimiter{out: out, act: mode == rxStallAct}}
+	if s.log.act {
+		rxstall.SetCloser(m.rxStallClose)
+	}
 	done := make(chan struct{})
 	var once sync.Once
 	go func() {
@@ -65,7 +69,32 @@ func rxStallStart(m *Manager, mode string, interval time.Duration, out rxStallLo
 			}
 		}
 	}()
-	return func() { once.Do(func() { close(done) }) }
+	return func() {
+		once.Do(func() {
+			close(done)
+			if s.log.act {
+				rxstall.SetCloser(nil)
+			}
+		})
+	}
+}
+
+// rxStallClose closes tracker id unless it has received data since the sweep that found
+// it unanswered (down: its download count then); taken out of m first, so that of two
+// callers only one closes it.
+func (m *Manager) rxStallClose(id string, down int64) bool {
+	c := m.Get(id)
+	if c == nil {
+		return false
+	}
+	if info := c.Info(); info == nil || info.DownloadTotal.Load() != down {
+		return false
+	}
+	if _, ok := m.connections.LoadAndDelete(id); !ok {
+		return false
+	}
+	_ = c.Close()
+	return true
 }
 
 type rxStallLog struct {

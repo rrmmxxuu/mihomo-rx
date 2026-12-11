@@ -2,6 +2,7 @@ package outboundgroup
 
 import (
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -139,6 +140,9 @@ type rxStallLab struct {
 	conns   map[string]*rxstall.Sample
 	members map[string]C.Proxy
 	deliver map[string]bool
+	flowing []string // hosts receiving data at every sweep
+	mu      sync.Mutex
+	closed  []string // by the closer (rx_stall_close_test.go); gone from the next sweep on
 }
 
 func newRXStallLab(t *testing.T, e *rxDegEnv, deliver ...string) *rxStallLab {
@@ -178,9 +182,20 @@ func (l *rxStallLab) answer(hosts ...string) {
 func (l *rxStallLab) step() bool {
 	l.e.clk.Add(time.Second)
 	now := l.e.clk.Now()
+	for _, h := range l.flowing {
+		l.conns[h].Down += 1000
+	}
+	l.mu.Lock()
+	gone := map[string]bool{}
+	for _, id := range l.closed {
+		gone[id] = true
+	}
+	l.mu.Unlock()
 	ids := make([]string, 0, len(l.conns))
 	for id := range l.conns {
-		ids = append(ids, id)
+		if !gone[id] {
+			ids = append(ids, id)
+		}
 	}
 	sort.Strings(ids)
 	samples := make([]rxstall.Sample, 0, len(ids))

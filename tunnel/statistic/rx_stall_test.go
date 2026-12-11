@@ -17,11 +17,19 @@ import (
 type stallTracker struct {
 	C.Conn // nil: only ID and Info are used
 	info   *TrackerInfo
+	m      *Manager // set: Close leaves it, as a real tracker does
+	closes atomic.Int32
 }
 
-func (t *stallTracker) ID() string                { return t.info.UUID.String() }
-func (t *stallTracker) Info() *TrackerInfo        { return t.info }
-func (t *stallTracker) Close() error              { return nil }
+func (t *stallTracker) ID() string         { return t.info.UUID.String() }
+func (t *stallTracker) Info() *TrackerInfo { return t.info }
+func (t *stallTracker) Close() error {
+	t.closes.Add(1)
+	if t.m != nil {
+		t.m.Leave(t)
+	}
+	return nil
+}
 func (t *stallTracker) Chains() C.Chain           { return t.info.Chain }
 func (t *stallTracker) ProviderChains() C.Chain   { return nil }
 func (t *stallTracker) RemoteDestination() string { return "" }

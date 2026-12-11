@@ -23,7 +23,10 @@ func init() {
 	}
 
 	go DefaultManager.handle()
-	rxStallStart(DefaultManager, rxStallMode, rxStallInterval, rxStallDefaultLog) // mihomo-rx (rx8h, rx8k): stall detector
+	// mihomo-rx (rx8h, rx8k): stall detector. Started a second after init, not in it: its
+	// mode line must not come before the version line of `-v` (OpenClash parses that
+	// line), and a run that ends at once (-v, -t) needs no sampler.
+	time.AfterFunc(rxStallInterval, func() { rxStallStart(DefaultManager, rxStallMode, rxStallInterval, rxStallDefaultLog) })
 }
 
 type Manager struct {

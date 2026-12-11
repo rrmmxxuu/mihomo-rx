@@ -551,3 +551,93 @@ ok  	github.com/metacubex/mihomo/adapter/outboundgroup	141.985s
 - 冷却期间真的有成员坏了、而后面成员的常规测速仍失败（不合格）时，检查测不到对照，降级要等后面成员的测速恢复。这与修改前相同（以前没有合格对照同样不能降级），冷却没有加长这段时间。
 - 证据推迟到 D：真实故障中按目标回避晚约 2 s 生效；这段时间里新连接仍按计划接力，不失败。
 - 实验室复测（global-slowdown 与 outage 场景）尚未运行，由协调方负责。
+
+## 12. 配置重载时延续 Fallback 状态（rx8-widespread：3d295ca5）
+
+### 证据
+
+实验室 results/20261211-005846-config-reload-short-rx8b（12e4cb4e）：A 路径在 00:59:33–01:00:43、01:00:58–01:01:43、01:01:58–01:02:33 三段黑洞；01:00:13、01:01:13、01:02:13 三次 `PUT /configs?force=true`（同一文件）。
+
+- 每次重载后都出现 "CDN: using 甲骨文"：新组从 Unknown 开始，测速历史是空的（节点对象也是新的），按"存活"选回坏掉的 甲骨文，3–6 s 后重新验证、重新降级。
+- 回归保持时间从最后一次重新降级算起，甲骨文 在 01:05:19 才回来，比故障结束晚约 166 s。
+- CDN 共切换 8 次，低倍率 多承载 194 s；没有新失败（接力兜住了）。
+- 重复故障的退避级别（300/600 s）也随重载丢失。
+
+### 修改（rx_carry.go；tunnel/rx_reload.go；constant/rx_relay.go）
+
+- `C.RXHandOver`：tunnel 在 `UpdateProxies` 里先让被替换的组退役（`RXRetire`，在途结果作废），再把它的状态交给新配置里同名的组。`UpdateProxies` 在 `loadProvider` 之前，新组此时还没有流量和测速。
+- 旧组在自己的锁下复制出纯值（`rxCarry`：成员名、时间、计数、延迟数组），不含任何 proxy、url-test 或组对象。新组不保留对旧组的引用，旧组照常释放。
+- 新组把这些值放在 `inherited`（按成员名）里，第一次见到该成员（选路、计划、回归）时接收（`peekLocked`/`memberLocked` → `adoptLocked`）。远程 proxy-provider 的成员要到 `loadProvider` 之后才出现，所以接收是延迟的。在此之前，未接收的降级状态让回归调度器继续运行（`anyDegradedLocked`）。
+- 新组的选路立即按延续的状态：重载后的第一条连接不会去已降级的成员（"CDN: using 低倍率"）。
+
+### 延续什么
+
+按成员名：
+- 状态（Good / Degraded），绝对时间：降级时刻、hold（最早返回）、恢复时刻；退避级别。
+- 回归连胜，带它所测节点的名字。下一轮回归测到同名节点（成员的 url-test 又选了它）时继续，否则重计。连胜只属于一条路径（§10 第 4 项），所以按名字而不是按节点对象。
+
+整个组：
+- 正在进行的广泛冷却（绝对结束时间）。
+- 按目标回避（failover 开启时；只带 10 分钟内的）。
+
+### 不延续
+
+- 在途的验证、冷却检查、接力计划：随旧组结束，结果作废。
+- 证据与线索计数（最近一分钟的证据）：新组重新收集。
+- 否证时间（refutedAt）、pin（上游另有保存）。
+- 新成员或改名的成员：从头开始。被删除的成员：状态留在 `inherited` 里直到过期，不会被接收。
+
+### 过期规则
+
+- failover 或 degrade 开关变了：整份丢弃（debug 日志 "not carried over: failover or degrade changed"）。
+- 成员状态在被复制后超过 `rxCarryMaxAge` = 5×recover-hold + `rxBackoffReset`（默认 600 s + 30 min = 40 min）才被接收：丢弃。5×recover-hold 是最长的 hold（退避级别 2），`rxBackoffReset` 之后退避本来就会清零。
+- recover-hold 改了：按新值和级别重算 hold。good-delay 改了：丢弃延续的连胜（它是按旧阈值测的）。
+
+### 日志
+
+每个组一行 info，只在有值得说的内容时出现：
+`fb: state carried over from the previous config: 甲骨文 degraded (back in 85s at the earliest), backoff 1; 低倍率 degraded (hold over), regression 2/5 on 低倍率-3; widespread cooldown (90s left); 12 per-target avoidance(s)`
+
+只延续了 Good 状态时不打日志。
+
+### url-test 一侧
+
+rx url-test 的状态（选中的节点、score window、按节点的 suspect/realFails/targetFails）在重载时同样丢失：url-test 对象和节点对象都是新的，节点的测速历史在节点对象里（上游行为）。实验室日志里每次重载后都是 "using X-1 (score -)"。
+
+这次实验里没有造成伤害：
+- 内层没有任何节点被接力证实为坏（内层 "failed for" 0 行）。甲骨文 的节点同时断，外层延续降级后 甲骨文 的内层选择不承载流量。
+- 可见的代价：低倍率 每次重载后先回到 低倍率-1（score 约 402），约 10 s 后第一轮测速完成才回到 低倍率-3（约 301）。分别在 01:00:23、01:01:23、01:02:23，三次多余的内层切换，切到较慢但可用的节点，没有失败。
+
+一般情况下的风险：被真实流量证实为坏、但测速能通过的节点，重载后可能再被选中，要接力重新证实（每条连接多一个 T0）。
+
+没有延续 url-test 状态：
+- 选中的节点由测速历史算出，只带选择会被第一次选路覆盖。
+- 按节点的惩罚表以节点对象为键，要再做一套按名字的延迟接收，超出"小而安全"的范围。
+
+可以作为后续项。
+
+### 测试（rx_carry_test.go、rx_carry_release_test.go）
+
+- TestRXCarryReloadDuringOutage：虚拟时钟复现实验室，降级后 35/95/155 s 三次重载，180 s 故障结束。三次重载都没有 "using 甲骨文"，每次都是 "using 低倍率"；重载后第一条连接走 低倍率；CDN 只切换 2 次（降级、恢复）；甲骨文 降级 1 次；返回时间与不重载相同（都是 4m0s）。日志依次为 "back in 85s"、"back in 25s"、"hold over"。
+- TestRXCarryParsedReload：组经 `ParseProxyGroup`（与 config.parseProxies 同一路径）解析两次，节点对象重建，经 `tunnel.UpdateProxies` 安装。
+- TestRXCarryBackoff：退避级别 1 延续（hold 300 s），恢复后再次重载、再次降级到级别 2。
+- TestRXCarryStreak：同名节点连胜继续（再 3 轮回来），节点改名则重计（5 轮）。
+- TestRXCarryMembersByName：改名的成员从头开始、删除的成员不被接收；provider 在重载后才加载时仍接收；超过期限才加载时为新状态，调度器不再等它。
+- TestRXCarryOptions：degrade 关、failover 关、rx 关（双向）都不延续；recover-hold 改变时重算；只有 Good 时不打日志。
+- TestRXCarryCooldownAndAvoidance：冷却剩余时间与按目标回避延续，过期的回避不带。
+- TestRXCarryReleasesOldGroup（`//go:build go1.24`，用 `weak`）：交接之后旧 Fallback 和它的 rxFb 都被回收。两者互相引用，终结器不保证运行，所以用弱指针。
+- 稳定性：-race -count=50 全部通过。
+- 变异检查（副本里撤回一处）：
+
+| 撤回 | 失败的测试 |
+|---|---|
+| tunnel 不调用 `RXHandOver` | 全部延续测试 |
+| `RXHandOver` 把旧组留在一个全局变量里 | TestRXCarryReleasesOldGroup |
+| 接收时不检查期限 | TestRXCarryMembersByName 的过期子测试 |
+| 不检查选项开关 | TestRXCarryOptions/failover_off |
+
+### 未验证
+
+- 真实的 `PUT /configs` 与远程 proxy-provider 的加载顺序只按代码推断（`UpdateProxies` 在 `loadProvider` 之前）；实验室复测由协调方负责。
+- 系统时钟在重载前后跳变时，绝对时间可能让 hold 变长或变短；期限规则只防止很旧的状态。
+- 一个组带多个 provider、只有部分加载时，接收按名字逐个进行，没有问题；但被删除成员的条目要到 40 分钟期限才清掉（每条几十字节）。

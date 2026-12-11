@@ -45,6 +45,34 @@ func TestRXRetireOnReload(t *testing.T) {
 	assert.Equal(t, 1, removed.retired)
 }
 
+type rxHandOverAdapter struct {
+	rxRetireAdapter
+	sawNew bool // the new map was visible when the state came over
+	got    C.ProxyAdapter
+}
+
+func (a *rxHandOverAdapter) RXHandOver(next C.ProxyAdapter) {
+	a.got = next
+	a.sawNew = Proxies()["fb"] != nil && Proxies()["fb"].Adapter() == next
+}
+
+// Review 3, item 5: the hand-over happens before the new map is published.
+func TestRXHandOverBeforePublish(t *testing.T) {
+	prev := Proxies()
+	t.Cleanup(func() {
+		configMux.Lock()
+		proxies = prev
+		configMux.Unlock()
+	})
+	oldA, newA := &rxHandOverAdapter{}, &rxRetireAdapter{}
+	UpdateProxies(map[string]C.Proxy{"fb": &rxRetireProxy{a: oldA}}, nil)
+	UpdateProxies(map[string]C.Proxy{"fb": &rxRetireProxy{a: newA}}, nil)
+	assert.Equal(t, 1, oldA.retired)
+	assert.Equal(t, C.ProxyAdapter(newA), oldA.got, "handed over to the group of the same name")
+	assert.False(t, oldA.sawNew, "the new group was not visible before it had the state")
+	assert.Equal(t, C.ProxyAdapter(newA), Proxies()["fb"].Adapter())
+}
+
 func TestRXPlanExhaustedStopsRetry(t *testing.T) {
 	assert.True(t, shouldStopRetry(fmt.Errorf("%w: %w", C.ErrRXPlanExhausted, errors.New("dial tcp: refused"))))
 	assert.False(t, shouldStopRetry(errors.New("dial tcp: refused")), "other errors keep upstream's retry")

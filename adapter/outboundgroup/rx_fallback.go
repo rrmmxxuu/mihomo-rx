@@ -204,7 +204,8 @@ type rxFb struct {
 	coolUntil   time.Time                          // widespread cooldown: evidence only checks the later members
 	checking    bool                               // a cooldown check runs
 	lastCheck   time.Time
-	inherited   map[string]rxMemberCarry // member name -> state a reload carried over, not adopted yet
+	inherited   map[string]rxMemberCarry        // member name -> state a reload carried over, not adopted yet
+	parked      map[string]map[string]time.Time // member name -> target -> carried per-target avoidance, merged when the member is first seen
 }
 
 func newRXFb(f *Fallback, opt FallbackOption) *rxFb {
@@ -433,6 +434,9 @@ func (s *rxFb) eligibleLocked(v rxView, target string, now time.Time) bool {
 }
 
 func (s *rxFb) avoidedLocked(target, name string, now time.Time) bool {
+	if at, ok := s.parked[name][target]; ok && now.Sub(at) <= rxTargetTTL { // carried, the member not seen yet
+		return true
+	}
 	at, ok := s.avoid[target][name]
 	return ok && now.Sub(at) <= rxTargetTTL
 }

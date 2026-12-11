@@ -338,3 +338,45 @@ func TestRXPassEndsEpisode(t *testing.T) {
 	assert.NotEqual(t, rxDegraded, st.state, "no bypass through the old cue")
 	assert.Equal(t, e.clk.Now(), st.badSince)
 }
+
+// §14 item 6: the carried per-target avoidance of a member whose provider loads after
+// the reload is kept (parked by name) and applies when the member appears.
+func TestRXCarryAvoidanceLateMember(t *testing.T) {
+	r := newRXReload(t)
+	a := rxLeaf("a", rxRefused, 100)
+	old := r.install(r.gen(rxDegOpt, a, rxLeaf("b", rxRefused, 100)))
+	old.s.memberProof(a, "x.example", old.f.GetProxies(false)[1])
+	next := r.install(r.gen(rxDegOpt, rxLeaf("b", rxRefused, 100)))
+	require.True(t, rxAvoided(next.s, a, "x.example"))
+	next.s.observe(next.f.GetProxies(false)) // only b: a's active entries would be pruned
+	a2 := rxLeaf("a", rxRefused, 100)
+	next.prov.set(a2, next.f.GetProxies(false)[0])
+	require.True(t, rxAvoided(next.s, a2, "x.example"), "unexpired avoidance of late-loaded a")
+	assert.Equal(t, []string{"b", "a"}, rxOrderFor(next, "x.example"), "a tried after b for that target")
+
+	// carried on through another reload before a appears
+	third := r.install(r.gen(rxDegOpt, rxLeaf("b", rxRefused, 100)))
+	assert.True(t, rxAvoided(third.s, a2, "x.example"))
+	// and past its TTL it is gone, swept by observe
+	r.clk.Add(rxTargetTTL + time.Second)
+	third.s.mu.Lock()
+	third.s.lastObserve = time.Time{}
+	third.s.mu.Unlock()
+	third.s.observe(third.f.GetProxies(false))
+	third.s.mu.Lock()
+	n := len(third.s.parked)
+	third.s.mu.Unlock()
+	assert.Zero(t, n)
+}
+
+func rxOrderFor(e *rxDegEnv, target string) []string {
+	views := e.s.views(e.f.GetProxies(false))
+	e.s.mu.Lock()
+	defer e.s.mu.Unlock()
+	order, _ := e.s.orderLocked(views, target, e.s.now())
+	var out []string
+	for _, p := range order {
+		out = append(out, p.Name())
+	}
+	return out
+}

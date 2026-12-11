@@ -138,17 +138,27 @@ func (s *rxFb) snapshot() *rxCarry {
 		}
 		c.members[name] = mc
 	}
-	if s.failover && len(s.avoid) > 0 {
+	if s.failover && len(s.avoid)+len(s.parked) > 0 {
 		c.avoid = make(map[string]map[string]time.Time, len(s.avoid))
+		put := func(target, name string, at time.Time) {
+			if now.Sub(at) > rxTargetTTL {
+				return
+			}
+			if c.avoid[target] == nil {
+				c.avoid[target] = map[string]time.Time{}
+			}
+			if cur, ok := c.avoid[target][name]; !ok || cur.Before(at) {
+				c.avoid[target][name] = at
+			}
+		}
 		for target, ms := range s.avoid {
 			for name, at := range ms {
-				if now.Sub(at) > rxTargetTTL {
-					continue
-				}
-				if c.avoid[target] == nil {
-					c.avoid[target] = map[string]time.Time{}
-				}
-				c.avoid[target][name] = at
+				put(target, name, at)
+			}
+		}
+		for name, ts := range s.parked { // a member still not seen: passed on
+			for target, at := range ts {
+				put(target, name, at)
 			}
 		}
 	}
@@ -208,12 +218,20 @@ func (s *rxFb) adopt(c *rxCarry) {
 	}
 	avoided := 0
 	if s.failover {
+		// parked by member name (its provider may not be loaded yet, and observe drops
+		// the active entries of names it does not see), merged when the member is seen
 		for target, ms := range c.avoid {
 			for name, at := range ms {
 				if now.Sub(at) > rxTargetTTL {
 					continue
 				}
-				s.markAvoidLocked(target, name, at)
+				if s.parked == nil {
+					s.parked = map[string]map[string]time.Time{}
+				}
+				if s.parked[name] == nil {
+					s.parked[name] = map[string]time.Time{}
+				}
+				s.parked[name][target] = at
 				avoided++
 			}
 		}
@@ -257,6 +275,7 @@ func rxCeilSeconds(d time.Duration) int {
 // adoptLocked gives p the state carried for its name, if any (once; a stale one is
 // dropped).
 func (s *rxFb) adoptLocked(p C.Proxy) *rxMember {
+	s.mergeParkedLocked(p.Name(), s.now())
 	mc, ok := s.inherited[p.Name()]
 	if !ok {
 		return nil
@@ -281,6 +300,48 @@ func (s *rxFb) adoptLocked(p C.Proxy) *rxMember {
 	}
 	s.members[p.Name()] = m
 	return m
+}
+
+// mergeParkedLocked makes the carried per-target avoidance of member name active, with
+// its original time (TTL) and within the store's capacity.
+func (s *rxFb) mergeParkedLocked(name string, now time.Time) {
+	ts, ok := s.parked[name]
+	if !ok {
+		return
+	}
+	delete(s.parked, name)
+	for target, at := range ts {
+		if now.Sub(at) > rxTargetTTL {
+			continue
+		}
+		if cur, ok := s.avoid[target][name]; ok && !cur.Before(at) {
+			continue
+		}
+		s.markAvoidLocked(target, name, at)
+	}
+}
+
+// sweepCarriedLocked drops carried state past its age: members not adopted within
+// rxCarryMaxAge, parked avoidance past rxTargetTTL (from observe and the scheduler).
+func (s *rxFb) sweepCarriedLocked(now time.Time) {
+	if len(s.inherited) > 0 {
+		maxAge := rxCarryMaxAge(s.recoverHold)
+		for name, mc := range s.inherited {
+			if now.Sub(mc.taken) > maxAge {
+				delete(s.inherited, name)
+			}
+		}
+	}
+	for name, ts := range s.parked {
+		for target, at := range ts {
+			if now.Sub(at) > rxTargetTTL {
+				delete(ts, target)
+			}
+		}
+		if len(ts) == 0 {
+			delete(s.parked, name)
+		}
+	}
 }
 
 // carriedDegradedLocked reports whether a carried, not yet adopted, member is degraded

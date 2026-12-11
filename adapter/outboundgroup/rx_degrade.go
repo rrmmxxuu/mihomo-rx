@@ -170,6 +170,7 @@ func (s *rxFb) observe(proxies []C.Proxy) {
 		m.proofs = rxPruneProofs(m.proofs, now, s.memberProofTTL)
 	}
 	s.pruneAvoidLocked(now, names)
+	s.sweepCarriedLocked(now)
 	degrade := s.degrade
 	s.mu.Unlock()
 	if coolOver {
@@ -575,6 +576,12 @@ func (s *rxFb) check(m C.Proxy, why string, rescuer C.Proxy) {
 // how many.
 func (s *rxFb) unavoidLocked(name string, since time.Time) int {
 	n := 0
+	for t, at := range s.parked[name] {
+		if !at.Before(since) {
+			delete(s.parked[name], t)
+			n++
+		}
+	}
 	for t, members := range s.avoid {
 		if at, ok := members[name]; ok && !at.Before(since) {
 			delete(members, name)

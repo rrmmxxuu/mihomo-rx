@@ -235,10 +235,12 @@ func UpdateProxies(newProxies map[string]C.Proxy, newProviders map[string]P.Prox
 	configMux.Lock()
 	oldProxies = proxies
 	oldProviders = providers
+	// mihomo-rx: the replaced groups retire and hand their state over before the new map
+	// is visible, so no reader sees a new group without it (rx code takes no tunnel lock)
+	rxRetire(oldProxies, newProxies)
 	proxies = newProxies
 	providers = newProviders
 	configMux.Unlock()
-	rxRetire(oldProxies, newProxies) // mihomo-rx
 	return
 }
 

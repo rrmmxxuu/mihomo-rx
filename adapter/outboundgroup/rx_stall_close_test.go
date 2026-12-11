@@ -83,6 +83,10 @@ func TestRXStallDegradeClosesUnanswered(t *testing.T) {
 	e.pr.reset()
 	e.pr.set("m1", 120, "m2", 80)
 	e.confirm()
+	require.NotNil(t, e.member(m1).confirm, "the stall term alone: re-checked first")
+	assert.Empty(t, closed(), "not degraded yet: nothing closed")
+	l.steps(8)
+	e.confirm()
 	require.Equal(t, rxDegraded, e.member(m1).state)
 	assert.ElementsMatch(t, []string{"t011.lab", "t012.lab"}, closed(),
 		"not m2's t031.lab, not t021.lab receiving data, not the idle t023.lab")

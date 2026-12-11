@@ -1115,6 +1115,17 @@ type rxConfirm struct {
 	armedAt  time.Time // the verification's sample: member proofs after it came while the confirm waited
 	detail   string
 	running  bool
+	re       *rxStallRe // the stall re-check pending (rx_stall.go)
+}
+
+// rxStallRe is what a confirm found, kept for its stall re-check: only the stall term is
+// evaluated again, the rest stands.
+type rxStallRe struct {
+	paths []rxPath
+	bad   int
+	parts []string // the paths' and the handshake's results
+	ctl   rxMeasured
+	used  *rxControl
 }
 
 // confirmDue starts the confirms that are due (from a timer, and from the group's own
@@ -1154,51 +1165,59 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 		defer s.verifyDone()
 	}
 	limit := 2 * s.goodDelay
-	// the member's choice now (§16): a url-test that chose again since the verification
-	// is measured on its current node, the frozen paths say nothing of it
-	paths := c.paths
 	cur := s.firstPath(m)
-	if cur.inner != nil && len(paths) > 0 && paths[0].inner == cur.inner && cur.sel != paths[0].sel {
-		paths = []rxPath{cur}
-	}
-	results := make([]rxMeasured, len(paths))
-	var wg sync.WaitGroup
-	for i, p := range paths {
-		i, p := i, p
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			d, err := s.measure(p.leaf)
-			results[i] = rxMeasured{path: p, delay: d, err: err}
-		}()
-	}
-	wg.Wait()
-	sampleAt := s.now()
-	bad := 0
-	parts := make([]string, len(results))
-	for i, r := range results {
-		if !r.within(limit) {
-			bad++
+	re := c.re
+	var paths []rxPath
+	var parts []string
+	var sampleAt time.Time
+	bad, shakeFailed := 0, false
+	if re != nil { // the stall re-check (rx_stall.go): the confirm's probes and handshake stand
+		paths, bad, parts, sampleAt = re.paths, re.bad, append([]string(nil), re.parts...), s.now()
+	} else {
+		// the member's choice now (§16): a url-test that chose again since the verification
+		// is measured on its current node, the frozen paths say nothing of it
+		paths = c.paths
+		if cur.inner != nil && len(paths) > 0 && paths[0].inner == cur.inner && cur.sel != paths[0].sel {
+			paths = []rxPath{cur}
 		}
-		parts[i] = r.String()
-	}
-	// a passing 204 says nothing of full-size segments (a PMTU blackhole): with live
-	// per-target evidence of domains, the first passing path must also complete a
-	// handshake with the newest of those targets (§17), else the member is still bad
-	shakeFailed := false
-	if bad < len(paths) && s.ctx.Err() == nil {
-		s.mu.Lock()
-		addr := s.shakeAddrLocked(m.Name(), s.now())
-		s.mu.Unlock()
-		for _, r := range results {
-			if addr != "" && r.within(limit) {
-				err := s.shake(r.path.leaf, addr)
-				shakeFailed = err != nil
-				parts = append(parts, rxShakeText(addr, err))
-				break
+		results := make([]rxMeasured, len(paths))
+		var wg sync.WaitGroup
+		for i, p := range paths {
+			i, p := i, p
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				d, err := s.measure(p.leaf)
+				results[i] = rxMeasured{path: p, delay: d, err: err}
+			}()
+		}
+		wg.Wait()
+		sampleAt = s.now()
+		parts = make([]string, len(results))
+		for i, r := range results {
+			if !r.within(limit) {
+				bad++
+			}
+			parts[i] = r.String()
+		}
+		// a passing 204 says nothing of full-size segments (a PMTU blackhole): with live
+		// per-target evidence of domains, the first passing path must also complete a
+		// handshake with the newest of those targets (§17), else the member is still bad
+		if bad < len(paths) && s.ctx.Err() == nil {
+			s.mu.Lock()
+			addr := s.shakeAddrLocked(m.Name(), s.now())
+			s.mu.Unlock()
+			for _, r := range results {
+				if addr != "" && r.within(limit) {
+					err := s.shake(r.path.leaf, addr)
+					shakeFailed = err != nil
+					parts = append(parts, rxShakeText(addr, err))
+					break
+				}
 			}
 		}
 	}
+	probed := append([]string(nil), parts...)
 	// nor of traffic that still stalls (rx_stall.go): connections unanswered right now on
 	// two targets or more
 	stalls := s.stalling(m.Name())
@@ -1209,7 +1228,9 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 	// the control again; failing, the verification's other later controls in turn
 	var ctl rxMeasured
 	var used *rxControl
-	if stillBad && s.ctx.Err() == nil {
+	if re != nil {
+		ctl, used = re.ctl, re.used
+	} else if stillBad && s.ctx.Err() == nil {
 		d, err := s.measure(c.control.path.leaf)
 		ctl = rxMeasured{path: c.control.path, delay: d, err: err}
 		if ctl.within(limit) && s.stillOn(c.control.p, c.control.path, true) {
@@ -1263,6 +1284,19 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 	if s.gen != c.gen || s.retired || s.ctx.Err() != nil || s.coolGen.Load() != c.coolGen {
 		ms.epEnd, ms.badSince, ms.lastBad = now, time.Time{}, time.Time{}
 		s.mu.Unlock()
+		return
+	}
+	if re == nil && decidable && ctlOK && stalls != nil && bad < len(paths) && !shakeFailed {
+		// bad by the stall term alone: decided again later, by it alone (rx_stall.go);
+		// the confirm stays pending, the member suspect, a held cue held
+		c.re = &rxStallRe{paths: paths, bad: bad, parts: probed, ctl: ctl, used: used}
+		c.at, c.running = now.Add(rxStallRecheck), false
+		ms.confirm, ms.verifying = c, true
+		ms.heldCue, ms.heldBy = held, heldBy
+		s.armConfirmLocked(now)
+		s.mu.Unlock()
+		log.Infoln("[SmartLite] %s: %s passing again [%s] but still unanswered on %s: decided again in %ds",
+			s.f.Name(), m.Name(), strings.Join(probed, ", "), strings.Join(stalls, ", "), int(rxStallRecheck.Seconds()))
 		return
 	}
 	first := ms.badSince

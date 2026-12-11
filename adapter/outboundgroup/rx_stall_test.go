@@ -223,8 +223,8 @@ func (l *rxStallLab) steps(n int) {
 // rxStallLabConfirm: m1's connections to t011.lab and t012.lab go unanswered (an
 // aggregate: both avoided, a verification with m1 failing and m2 passing, the confirm
 // pending 10 s on); during scripts the sweeps until the confirm, where m1's probe and
-// the control pass.
-func rxStallLabConfirm(t *testing.T, during func(l *rxStallLab)) (*rxDegEnv, C.Proxy, *rxLogs) {
+// the control pass. The lab goes on: a stall re-check (rxStallRecheck) is swept up to.
+func rxStallLabConfirm(t *testing.T, during func(l *rxStallLab)) (*rxDegEnv, C.Proxy, *rxLogs, *rxStallLab) {
 	t.Helper()
 	m1, m2 := rxLeaf("m1", rxRefused, 100), rxLeaf("m2", rxRefused, 100)
 	e := newRXDeg(t, rxDegOpt, m1, m2).gate()
@@ -246,15 +246,78 @@ func rxStallLabConfirm(t *testing.T, during func(l *rxStallLab)) (*rxDegEnv, C.P
 	e.pr.reset()
 	e.pr.set("m1", 120, "m2", 80)
 	e.confirm()
-	return e, m1, logs
+	return e, m1, logs, l
 }
 
 // §2.2 (pmtu-vision): the probe passes again, but m1's connections are still unanswered
-// at the confirm - the aggregate's own, avoided targets count: degraded.
+// at the confirm - the aggregate's own, avoided targets count. The stall term alone: not
+// decided yet; still unanswered at the re-check 8 s later: degraded then.
 func TestRXStallConfirmStillUnanswered(t *testing.T) {
-	e, m1, logs := rxStallLabConfirm(t, func(l *rxStallLab) { l.steps(3) })
-	assert.Equal(t, rxDegraded, e.member(m1).state)
-	logs.wait(t, "fb: m1 degraded (failed for 2 targets, verified: 1/1 failed [failed], control m2 80 ms; still failing 10s after the first evidence [120 ms, still unanswered on t011.lab, t012.lab], control m2 80 ms)")
+	e, m1, logs, l := rxStallLabConfirm(t, func(l *rxStallLab) { l.steps(3) })
+	first := e.clk.Now()
+	st := e.member(m1)
+	require.NotEqual(t, rxDegraded, st.state, "the stall term alone: re-checked first")
+	require.NotNil(t, st.confirm)
+	assert.True(t, st.verifying, "suspect meanwhile")
+	assert.Equal(t, first.Add(rxStallRecheck), st.confirm.at)
+	e.s.mu.Lock()
+	assert.Equal(t, first.Add(rxStallRecheck), e.s.confirmAt, "the timer armed for it")
+	e.s.mu.Unlock()
+	logs.wait(t, "fb: m1 passing again [120 ms] but still unanswered on t011.lab, t012.lab: decided again in 8s")
+	l.steps(8)
+	e.confirm()
+	st = e.member(m1)
+	assert.Equal(t, rxDegraded, st.state)
+	assert.Equal(t, first.Add(rxStallRecheck), st.degradedAt, "8 s after the confirm")
+	logs.wait(t, "fb: m1 degraded (failed for 2 targets, verified: 1/1 failed [failed], control m2 80 ms; still failing 18s after the first evidence [120 ms, still unanswered on t011.lab, t012.lab], control m2 80 ms)")
+}
+
+// Lab blip-a-8s (1df2e67d): at the confirm, 2 s after the path came back, requests of the
+// blip still wait on TCP's retransmission backoff - unanswered on two targets, the probe
+// passing. Answered within the re-check's 8 s: not degraded, a transient as if they had
+// not been unanswered at the confirm.
+func TestRXStallRecheckBlip(t *testing.T) {
+	e, m1, logs, l := rxStallLabConfirm(t, func(l *rxStallLab) { l.steps(3) })
+	require.NotNil(t, e.member(m1).confirm)
+	l.steps(3)
+	l.answer("t011.lab", "t012.lab")
+	l.steps(5)
+	e.confirm()
+	st := e.member(m1)
+	assert.NotEqual(t, rxDegraded, st.state)
+	assert.Nil(t, st.confirm)
+	assert.False(t, st.verifying)
+	logs.wait(t, "fb: m1 transient, not degraded")
+}
+
+// The control check holds at the re-check too: m2's own connections unanswered on two
+// targets by then - no passing control, not degraded.
+func TestRXStallRecheckControlUnanswered(t *testing.T) {
+	e, m1, _, l := rxStallLabConfirm(t, func(l *rxStallLab) { l.steps(3) })
+	require.NotNil(t, e.member(m1).confirm)
+	l.request("t031.lab", "t032.lab")
+	l.steps(8)
+	require.Len(t, rxstall.Pending(rxstall.Pair{Member: "m2", Group: "fb"}), 2)
+	e.confirm()
+	st := e.member(m1)
+	assert.NotEqual(t, rxDegraded, st.state)
+	assert.False(t, st.refutedAt.IsZero(), "refuted")
+}
+
+// A widespread cooldown while the re-check waits drops it, as any pending confirm.
+func TestRXStallRecheckDroppedByCooldown(t *testing.T) {
+	e, m1, _, l := rxStallLabConfirm(t, func(l *rxStallLab) { l.steps(3) })
+	require.NotNil(t, e.member(m1).confirm)
+	e.s.mu.Lock()
+	e.s.coolStartLocked(e.clk.Now())
+	e.s.coolUntil = e.clk.Now().Add(e.s.cooldown)
+	e.s.mu.Unlock()
+	l.steps(8)
+	e.s.confirmDue()
+	st := e.member(m1)
+	assert.NotEqual(t, rxDegraded, st.state)
+	assert.Nil(t, st.confirm)
+	assert.False(t, st.verifying)
 }
 
 // Lab blip-a-8s: requests sent during the blackhole, after the verification, go
@@ -262,7 +325,7 @@ func TestRXStallConfirmStillUnanswered(t *testing.T) {
 // the confirm: nothing is unanswered at the confirm - not degraded. Nor with one target
 // still unanswered.
 func TestRXStallConfirmLateAnswered(t *testing.T) {
-	e, m1, logs := rxStallLabConfirm(t, func(l *rxStallLab) {
+	e, m1, logs, _ := rxStallLabConfirm(t, func(l *rxStallLab) {
 		l.request("t021.lab", "t022.lab")
 		l.steps(5) // unanswered 4 s after the request
 		l.answer("t011.lab", "t012.lab", "t021.lab", "t022.lab")
@@ -272,7 +335,7 @@ func TestRXStallConfirmLateAnswered(t *testing.T) {
 	logs.wait(t, "fb: m1 transient, not degraded")
 	assert.False(t, logs.has("still unanswered"))
 
-	e, m1, _ = rxStallLabConfirm(t, func(l *rxStallLab) {
+	e, m1, _, _ = rxStallLabConfirm(t, func(l *rxStallLab) {
 		l.answer("t012.lab")
 		l.step()
 	})
@@ -281,10 +344,10 @@ func TestRXStallConfirmLateAnswered(t *testing.T) {
 
 // §2.4: a control whose own connections are unanswered at the confirm is no passing
 // control: not degraded. Its connections unanswered after the verification but answered
-// late before the confirm: a control - degraded (m1's still hang).
+// late before the confirm: a control - degraded (m1's still hang, at the re-check too).
 func TestRXStallControlUnanswered(t *testing.T) {
 	run := func(late bool) (rxMember, *rxLogs) {
-		e, m1, logs := rxStallLabConfirm(t, func(l *rxStallLab) {
+		e, m1, logs, l := rxStallLabConfirm(t, func(l *rxStallLab) {
 			l.request("t031.lab", "t032.lab")
 			l.steps(5)
 			if late {
@@ -292,6 +355,10 @@ func TestRXStallControlUnanswered(t *testing.T) {
 			}
 			l.step()
 		})
+		if e.member(m1).confirm != nil { // the stall re-check
+			l.steps(8)
+			e.confirm()
+		}
 		return e.member(m1), logs
 	}
 	st, logs := run(false)
@@ -379,4 +446,27 @@ func TestRXStallRegressTargetDownForAll(t *testing.T) {
 	logs.wait(t, "fb: m1 round on m1: the handshake with cdn.b.example:443 failed (")
 	logs.wait(t, "), through m2 too (")
 	logs.wait(t, "): inconclusive, its sample dropped")
+}
+
+// The re-check is for the stall term alone: with the handshake failing, or the probe,
+// besides connections unanswered, the confirm decides at once as before.
+func TestRXStallRecheckOnlyForStallAlone(t *testing.T) {
+	for _, shake := range []bool{true, false} {
+		e, m1, tgt := rxPMTUEnv(t, rxTwoDomains)
+		rxstall.Publish(map[rxstall.Pair]*rxstall.Waiting{{Member: "m1", Group: "fb"}: {Targets: []string{"t011.lab", "t012.lab"}}})
+		t.Cleanup(func() { rxstall.Publish(nil) })
+		logs := rxCaptureFresh(t)
+		if shake {
+			tgt.broken.Store(true)
+			e.pr.set("m1", 120, "m2", 80)
+		} else {
+			e.pr.set("m1", 0, "m2", 80)
+		}
+		e.confirm()
+		st := e.member(m1)
+		require.Equal(t, rxDegraded, st.state, "shake %v", shake)
+		assert.Nil(t, st.confirm)
+		logs.wait(t, "still unanswered on t011.lab, t012.lab], control m2 80 ms)")
+		assert.False(t, logs.has("decided again"))
+	}
 }

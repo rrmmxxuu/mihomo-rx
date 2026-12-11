@@ -28,6 +28,12 @@ import (
 	"github.com/metacubex/mihomo/tunnel"
 )
 
+// rxStallRecheck: a confirm that finds its member bad only by connections unanswered now
+// (its probes and handshake passing) decides this much later, by the stall term alone:
+// requests of a short outage may still wait on TCP's retransmission backoff (a doubled
+// RTO) when the path is back already (lab blip-a-8s).
+const rxStallRecheck = 8 * time.Second
+
 func init() { rxstall.SetSink(rxStallSink) }
 
 // rxStallSink takes an aggregate whose group is an rx fallback of the live configuration

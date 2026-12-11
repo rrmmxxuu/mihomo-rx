@@ -1071,7 +1071,7 @@ PMTU 黑洞和代理冻结的症状是：连接已经过了握手，发出新请
    - 对 (F, M) 的每个 target：做 `memberProof(M, target, "", nil)` 的锁内部分（抽出为 `proveLocked`，语义不变），并调用 `memberCue(M, target, nil)`（≥2 个域名或 ≥3 个目标时升级为验证，沿用原规则）。不直接调 `memberProof`，是因为它每个 target 写一行 Info，而这里要求每个聚合一行。
    - 冷却期内不回避（与 `memberProof` 一致），线索照常（冷却期内线索变成 check，与中继一致）。
    - `memberCue` 原来的 Debug 日志对 `rescuer` 直接调 `Name()`，nil 会 panic；改成 nil 时写 `M stalled for T`。`cue`、`verify`、`controls`、`check` 本来就处理 nil rescuer。
-5. **确认门**（`runConfirm`，第三个提交改过，见下面"确认门改为此刻仍未回答"）：`stalls := stalling(M)`，`stillBad := 全部路径失败 || 握手失败 || stalls != nil`。`stalling`：采样器最近一次扫描发布的快照里，(M, F) 此刻仍未回答的连接覆盖 ≥2 个不同目标（域名和 IP 前缀都算）。**已回避的目标也算**：聚合自己的那些连接到确认时还挂着，正是成员仍然坏的证据（pmtu-vision 下它们永远等不到回包）。确认细节里加 `still unanswered on t011.lab, t012.lab`。
+5. **确认门**（`runConfirm`，第三个提交改过，见下面"确认门改为此刻仍未回答"）：`stalls := stalling(M)`，`stillBad := 全部路径失败 || 握手失败 || stalls != nil`。`stalling`：采样器最近一次扫描发布的快照里，(M, F) 此刻仍未回答的连接覆盖 ≥2 个不同目标（域名和 IP 前缀都算）。**已回避的目标也算**：聚合自己的那些连接到确认时还挂着，正是成员仍然坏的证据（pmtu-vision 下它们永远等不到回包）。确认细节里加 `still unanswered on t011.lab, t012.lab`。第五个提交起，stillBad 只因这一项时不当场决定，8 s 后只就这一项再看一次（见下面"只因此刻仍未回答不好时，8 s 后再看一次"）。
 6. **control 护栏**（设计 §2.4）：确认时 control 自己（以 control 的名字查 (control, F)）此刻也有 ≥2 个目标的连接未回答，就不算通过的 control（`used = nil`），走原来"没有 control 通过"的分支（`refutedAt`，不降级）。只加在 `runConfirm` 已有的"control 现在仍可用"检查里；`verify` 第一次选 control 时没有加。
 7. **全局护栏**（设计 §2.4）：`rxFb.stallAt`（成员名 → 最近一次聚合的时间，超过检测器窗口 30 s 就删）。一个成员的聚合到来时，窗口内已有**另一个**成员的聚合：
    - 按 verify 里 widespread 结论的做法：未在冷却就 `coolStartLocked`（作废进行中的验证和确认），`coolUntil = now + cooldown`；
@@ -1223,6 +1223,56 @@ PMTU 黑洞和代理冻结的症状是：连接已经过了握手，发出新请
 - 扫描后到关闭之间只核对下载计数；核对和 `Close()` 之间极短的窗口里到达的数据无法排除。
 - 降级发生在快照之后、成员上新发的请求还没到 TU 的，不在快照里，不会被关（它们按原来的方式等应用超时）。
 - closer 在降级的 goroutine 上同步执行（验证 worker 或确认），`Close()` 慢会拖慢它；没测过。
+
+### 只因"此刻仍未回答"不好时，8 s 后再看一次（第五个提交，实验室 blip-a-8s）
+
+问题：实验室 1df2e67d（`results/*blip-a-8s-rx8k2-p-r2/rx.log`）：8 s 黑洞，+10 s 的确认里 `still unanswered on t009.lab, t029.lab`，把 甲骨文 降级了。这时路已经通了 2 s，那些请求还在等 TCP 重传退避，之后不久就回答了。加上降级时断开以后，这样的误降级还会把马上就要恢复的连接断掉。
+
+改动（`runConfirm`，`rxStallRecheck = 8 s`，约一次翻倍的 RTO）：
+- 确认时 stillBad **只**因为卡顿这一项（探测有路径通过、握手没失败、control 可用、可判定）时，这次不决定：确认保持挂起（成员仍是 suspect，挂着的线索仍挂着），`c.at = now + 8 s`，重新设定时器，把这次的探测和握手结果、control 及其结果记在 `c.re`（`rxStallRe`）。Info：`fb: m1 passing again [120 ms] but still unanswered on t011.lab, t012.lab: decided again in 8s`。
+- 8 s 后再跑一次 `runConfirm`：不再测探测、握手和 control，只重新看卡顿这一项（同一个判定：此刻仍未回答、≥2 个不同目标）。之后走原来的加锁部分：成员仍是这次确认的（`ms.confirm == c`）、gen、retired、ctx、冷却代次照常检查；control 仍可用、没降级、没在验证、**此刻自己也不卡**的检查也照常做。仍卡：降级（降级时断开照常）；不卡了：和卡顿这一项本来就是 false 完全一样，走原来的 switch（transient，或"passing again but ..."）。
+- 只再看一次（`c.re` 不为空时不再挂起）。探测或握手失败、或所有路径都失败的确认，和以前一样立刻决定。
+- 等待期间冷却开始（`coolStartLocked` 清掉挂起的确认），这次确认就作废，和其他挂起的确认一样。
+
+代价：pmtu-vision 这类确实一直卡的情形，降级晚 8 s（确认 +10 s → +18 s），断开也晚 8 s。
+
+测试：
+
+| 测试 | 内容 |
+|---|---|
+| `TestRXStallConfirmStillUnanswered`（改） | 确认时只因卡顿：不降级、确认挂起、suspect、`c.at` 和定时器都是 +8 s、一行 `decided again in 8s`；8 s 后仍卡：降级，`degradedAt` = 确认时间 + 8 s，细节 `still failing 18s after the first evidence` |
+| `TestRXStallRecheckBlip`（实验室 blip-a-8s） | 确认时两条仍挂着，8 s 内回答：不降级，transient |
+| `TestRXStallRecheckControlUnanswered` | 8 s 内 control m2 自己两条未回答：不降级（refuted） |
+| `TestRXStallRecheckDroppedByCooldown` | 等待中冷却开始：确认作废，不降级 |
+| `TestRXStallRecheckOnlyForStallAlone`（反例） | 握手失败 + 卡顿、探测失败 + 卡顿：和以前一样当场降级，没有 `decided again` |
+| `TestRXStallControlUnanswered`（改） | control 晚回答的那一例：再看一次后降级 |
+| `TestRXStallDegradeClosesUnanswered`（改） | 第一次确认后仍一条不关；8 s 后降级才关 |
+
+`rxStallLabConfirm` 多返回一个 lab，测试在等待的 8 s 里继续逐秒扫描。
+
+红 → 绿：只加常量、不改 `runConfirm` 时，StillUnanswered、RecheckBlip、RecheckControlUnanswered、RecheckDroppedByCooldown、DegradeClosesUnanswered 失败（都在第一次确认就降级了）；实现后全部通过。
+
+变异检查：
+
+| 变异 | 失败的测试 |
+|---|---|
+| 去掉再看一次（条件前加 `false &&`） | RecheckBlip、ConfirmStillUnanswered、RecheckControlUnanswered、RecheckDroppedByCooldown、DegradeClosesUnanswered |
+| 再看时沿用第一次的卡顿结论 | RecheckBlip |
+| 再看时不查 control 是否在卡 | RecheckControlUnanswered |
+| 不等 8 s（`c.at = now`） | ConfirmStillUnanswered（`c.at`） |
+| 不重新设定时器 | ConfirmStillUnanswered（`confirmAt`） |
+| 握手失败时也再看 | RecheckOnlyForStallAlone |
+| 所有路径失败时也再看 | RecheckOnlyForStallAlone |
+
+"握手失败时也再看"起初没被抓到（没有测试同时有握手失败和卡顿），加了 `TestRXStallRecheckOnlyForStallAlone`。测试里时钟是虚拟的、定时器不会自己触发，所以"等 8 s"和"重新设定时器"靠断言 `c.at` 和 `confirmAt` 固定。
+
+复杂度：生产代码净增约 30 行（不计注释和空行：新增 66，删除 36；大部分是测量那一段挪进 `else` 后的缩进变化）。
+
+未验证 / 疑点：
+- 8 s 来自协调方的估计（短中断之后一次翻倍的 RTO），没有在实验室测过 blip 之后请求要多久才回答；更长的中断（RTO 已经翻了几次）8 s 可能不够，仍会误降级。
+- 再看时用的是 8 s 前的探测、握手和 control 结果；这 8 s 里探测变坏不会被这一次看到（按协调方的要求保持简单），之后的证据会再触发验证。
+- 等待期间成员一直是 suspect，新连接先避开它，和确认窗口一样；对真正的 blip 这多了最多 8 s 的回避。
+- 重载时挂起的确认不延续（rx_carry 原有规则），再看一次也一样丢掉。
 
 ### 回放
 

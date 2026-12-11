@@ -51,6 +51,15 @@ func rxStallStart(m *Manager, disabled bool, interval time.Duration, out rxStall
 	return func() { once.Do(func() { close(done) }) }
 }
 
+// rxStallBuiltin reports a built-in policy as the leaf of a chain.
+func rxStallBuiltin(leaf string) bool {
+	switch leaf {
+	case "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE":
+		return true
+	}
+	return false
+}
+
 type rxStallLog struct {
 	Info, Debug func(string)
 }
@@ -86,6 +95,9 @@ func (s *rxStallSampler) sweep(now time.Time) {
 		}
 		chains := append([]string(nil), info.Chain...)
 		info.rxMu.RUnlock()
+		if len(chains) > 0 && rxStallBuiltin(chains[0]) { // not proxied
+			return true
+		}
 		s.samples = append(s.samples, rxstall.Sample{
 			ID: c.ID(), Up: info.UploadTotal.Load(), Down: info.DownloadTotal.Load(),
 			Start: info.Start, Chains: chains, Host: host, Port: port, Network: "tcp",

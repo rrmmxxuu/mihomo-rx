@@ -139,3 +139,34 @@ func TestStallLimiter(t *testing.T) {
 	assert.Len(t, lines.debug, 1)
 	assert.Contains(t, lines.debug[0], "known-slow")
 }
+
+func TestStallSkipsBuiltinPolicies(t *testing.T) {
+	m := stallManager()
+	var trs []*stallTracker
+	for _, leaf := range []string{"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "node"} {
+		tr := newStallTracker(leaf+".example.com", C.TCP)
+		tr.info.Chain = C.Chain{leaf, "group"}
+		m.Join(tr)
+		trs = append(trs, tr)
+	}
+	var lines stallLines
+	s := &rxStallSampler{m: m, det: rxstall.New(rxstall.DefaultParams()), log: rxStallLimiter{out: lines.log()}}
+	now := time.Now()
+	tick := func() { now = now.Add(time.Second); s.sweep(now) }
+	for _, tr := range trs {
+		tr.info.DownloadTotal.Store(5000)
+	}
+	tick()
+	for _, tr := range trs {
+		tr.info.UploadTotal.Store(300)
+	}
+	tick()
+	for i := 0; i < 6; i++ {
+		tick()
+	}
+	got := lines.infos()
+	require.Len(t, got, 1)
+	assert.Contains(t, got[0], "node.example.com")
+	assert.True(t, rxStallBuiltin("PASS"))
+	assert.False(t, rxStallBuiltin("pass-through-node"))
+}

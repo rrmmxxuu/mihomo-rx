@@ -4,6 +4,7 @@ package outboundgroup
 //
 // score-window: score a node by the median of its successful delays in the last N
 //               samples plus fail-penalty per failed sample, instead of its last delay.
+//               Failures older than a run of rxForgiveRun successes are forgiven.
 // recheck:      when the group itself fails a URL test (e.g. a fallback above it tests
 //               it), probe once through the best other node before the failure is
 //               recorded. On success that node becomes the group's node (fresh samples
@@ -32,6 +33,7 @@ const (
 	rxMaxFailPenalty     = 60000
 	rxStateMaxAge        = 5 * time.Minute // suspect / committed state without new samples
 	rxNoScore            = int64(1) << 40  // no successful sample in the window
+	rxForgiveRun         = 3               // successes in a row that forgive the failures before them
 )
 
 type rxURLTest struct {
@@ -144,11 +146,11 @@ func rxLastSample(p C.Proxy, testUrl string) time.Time {
 // score is lower-is-better: baseScore plus fail-penalty per real-traffic failure charged
 // to the node in the last 10 minutes (failover only). Callers hold r.mu.
 func (r *rxURLTest) score(p C.Proxy, testUrl string) int64 {
-	s := r.baseScore(p, testUrl)
+	s, since := r.baseScoreSince(p, testUrl)
 	if len(r.realFails) == 0 || r.missing(s) {
 		return s
 	}
-	if n := r.realFailsLocked(p, time.Now()); n > 0 {
+	if n := r.realFailsLocked(p, time.Now(), since); n > 0 {
 		s += n * r.failPenalty // n <= rxMaxRealFails
 		if r.scoreWindow <= 0 && s >= 0xffff {
 			s = 0xfffe // still a measured node, worse than any clean one
@@ -170,8 +172,17 @@ func rxMedian(delays []int64) int64 {
 // baseScore is the score from health checks alone. Without a score window it is the
 // upstream last delay.
 func (r *rxURLTest) baseScore(p C.Proxy, testUrl string) int64 {
+	s, _ := r.baseScoreSince(p, testUrl)
+	return s
+}
+
+// baseScoreSince is baseScore plus the time of the oldest sample of the run of
+// rxForgiveRun successes that forgave older failures (zero: no such run). Walking from the
+// newest sample, failures count until that run is complete; the older ones do not: a
+// node that passes again is judged by what it does now, not by a burst long ago.
+func (r *rxURLTest) baseScoreSince(p C.Proxy, testUrl string) (int64, time.Time) {
 	if r.scoreWindow <= 0 {
-		return int64(p.LastDelayForTestUrl(testUrl))
+		return int64(p.LastDelayForTestUrl(testUrl)), time.Time{}
 	}
 	hist := rxHistory(p, testUrl)
 	if len(hist) > r.scoreWindow {
@@ -179,17 +190,27 @@ func (r *rxURLTest) baseScore(p C.Proxy, testUrl string) int64 {
 	}
 	delays := make([]int64, 0, len(hist))
 	var fails int64
-	for _, h := range hist {
+	var since time.Time
+	run, forgiving := 0, true
+	for i := len(hist) - 1; i >= 0; i-- {
+		h := hist[i]
+		if h.Delay != 0 {
+			delays = append(delays, int64(h.Delay))
+		}
+		if !forgiving {
+			continue
+		}
 		if h.Delay == 0 {
 			fails++
-		} else {
-			delays = append(delays, int64(h.Delay))
+			run = 0
+		} else if run++; run >= rxForgiveRun {
+			since, forgiving = h.Time, false
 		}
 	}
 	if len(delays) == 0 {
-		return rxNoScore
+		return rxNoScore, time.Time{}
 	}
-	return rxMedian(delays) + fails*r.failPenalty // <= 65535 + 10*60000
+	return rxMedian(delays) + fails*r.failPenalty, since // <= 65535 + 10*60000
 }
 
 // missing reports a score that carries no delay information.

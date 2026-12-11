@@ -84,11 +84,12 @@ func rxFailoverTimeoutOption(ms int) time.Duration {
 
 // --- group side -----------------------------------------------------------------
 
-// realFailsLocked counts the real failures charged to p in the last 10 minutes.
-func (r *rxURLTest) realFailsLocked(p C.Proxy, now time.Time) int64 {
+// realFailsLocked counts the real failures charged to p in the last 10 minutes, not those
+// before since (the forgiving run of its health checks, see baseScoreSince; zero: all).
+func (r *rxURLTest) realFailsLocked(p C.Proxy, now, since time.Time) int64 {
 	var n int64
 	for _, t := range r.realFails[p] {
-		if now.Sub(t) <= rxRealFailWindow {
+		if now.Sub(t) <= rxRealFailWindow && !t.Before(since) {
 			n++
 		}
 	}

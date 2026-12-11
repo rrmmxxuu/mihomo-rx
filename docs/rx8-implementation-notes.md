@@ -1022,3 +1022,28 @@ PMTU 黑洞和代理冻结的症状是：连接已经过了握手，发出新请
 - 真实 trace 上的误报（没有对应故障日志的聚合事件）还没有逐条核对；参数没有调过。
 - stall-after-handshake（先回响应头后卡住）仍然分辨不出来，只有 `closed-after-short-reply` 这个观察信号。
 - 每秒一次的采样分辨率是 1 s，Wait 有 ±1 s 的误差。
+
+## 19. url-test 评分：连续成功后，之前的失败不再计分（rx8i）
+
+### 问题
+
+路由器上（2026-12-11 19:49–20:05）：节点「春川 Tokyo」在一分钟内连续测试失败几次（recheck 和 fallback 探测的样本也进历史），之后每次测试都通过、约 90 ms，但 score ≈ 中位数 + 1000 × 窗口内失败数，约 2000–5000，持续约 15 分钟。而大致隔一次失败一次的 Cloudflare 节点窗口里失败更少，score 反而更低。组每 30 秒在这些不稳的节点间切换，上面的 fallback 组一直是降级状态。url-test 的意思是"用最快的稳定节点"，很久以前的一阵失败不应该比持续的不稳更重。
+
+### 修改
+
+- `rxForgiveRun = 3`。`baseScoreSince`（`baseScore` 是它的包装）从窗口里最新的样本往旧的走，数失败样本，直到凑满连续 3 个成功样本；这一段之前更旧的失败不计。中位数仍然是窗口内全部成功延迟的中位数。例（旧→新）：`FFFFSSSS` 0 次；`SFSSFSFS` 3 次；`SSSFSSSF` 1 次；`FFSS` 2 次（段太短）。
+- `score` 里真实流量的失败（`realFails`，failover 记的账）：早于这段成功样本里最旧一条的时间的记账同样不计（`realFailsLocked` 多了 `since` 参数）。没有这样的成功段则和以前一样。
+- 没有新配置项、没有新定时器。tolerance、recheck、suspect/committed、failover 不变；`score-window` 为 0 时不变。
+- `tunnel/statistic/rx_stall.go`：叶子（`Chain[0]`）是 DIRECT、REJECT、REJECT-DROP、PASS、COMPATIBLE 的连接不采样，它们不走代理，之前污染影子日志。
+
+### 测试
+
+- `rx_forgive_test.go`：`TestRXForgiveCounting`（计数表）、`TestRXForgiveRouterBurst`（F×5 后 S×4：前两个成功不选，第 3 个成功后选 T）、`TestRXForgiveFlakyNodeKeepsItsPenalty`、`TestRXForgiveRealFailures`、`TestRXForgiveNoScoreWindow`。
+- `TestStallSkipsBuiltinPolicies`。
+- 变异检查：把 `rxForgiveRun` 改成 1000（等于关闭）时前三个正向测试失败、两个反例仍通过；关掉内置策略过滤时 stall 测试失败。
+
+### 未验证
+
+- 没有在路由器上跑；3 这个值来自一次观测，没有在更多 trace 上调。
+- 连续 3 个成功意味着最少约 3 × interval（2 分钟间隔下约 6 分钟）才能洗掉一段失败；recheck 和 fallback 探测的成功样本会让它更快。没有实测过这个时间。
+- 失败样本和 realFails 的时间比较用的是各自记录的时钟时间，没有处理时钟回拨。

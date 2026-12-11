@@ -3,6 +3,7 @@ package outboundgroup
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync/atomic"
@@ -418,4 +419,61 @@ func TestRXCooldownCheckStaleLater(t *testing.T) {
 	e2.s.cue(c, "continued failure", d)
 	time.Sleep(50 * time.Millisecond)
 	assert.Empty(t, e2.pr.callList(), "the verification checked the later members just now")
+}
+
+// The lab's pmtu-blackhole shape: the first route delivers part of the ServerHello
+// flight and stalls (no EOF); the second answers. The client gets the second's reply,
+// through real TCP (the goroutine path) and through pipes.
+func TestRXRelayPartialReplyThenStall(t *testing.T) {
+	for _, n := range []int{1, 5, 20, len(rxServerHello) - 1} {
+		n := n
+		t.Run(fmt.Sprintf("tcp %d bytes", n), func(t *testing.T) {
+			stall := make(chan struct{})
+			first := rxServe(t, func(c net.Conn) {
+				if _, err := rxReadRecord(c); err != nil {
+					return
+				}
+				_, _ = c.Write(rxServerHello[:n])
+				<-stall
+			})
+			t.Cleanup(func() { close(stall) }) // before rxServe's own cleanup waits for it
+			second := rxServe(t, rxTLSServer(0))
+			f, _ := rxFbGroup(t, rxRelayOpt, rxLeaf("first", rxTo(first), 100), rxLeaf("second", rxTo(second), 100))
+			conn, err := f.DialContext(context.Background(), rxMeta(t))
+			require.NoError(t, err)
+			defer conn.Close()
+			got, err := rxExchangeTLS(t, conn, rxClientHello(false, 0), 0, 3*time.Second)
+			require.NoError(t, err)
+			require.Equal(t, rxServerHello, got)
+			assert.Equal(t, "second", conn.Chains()[0])
+		})
+		t.Run(fmt.Sprintf("pipe %d bytes", n), func(t *testing.T) {
+			stall := make(chan struct{})
+			t.Cleanup(func() { close(stall) })
+			first := rxLeaf("first", func(context.Context, *C.Metadata) (net.Conn, error) {
+				a, b := net.Pipe()
+				go func() {
+					defer b.Close()
+					if _, err := rxReadRecord(b); err != nil {
+						return
+					}
+					_, _ = b.Write(rxServerHello[:n])
+					<-stall
+				}()
+				return outbound.NewConn(a, &rxE2ENode{Direct: outbound.NewDirect(), name: "first"}), nil
+			}, 100)
+			second := rxLeaf("second", func(context.Context, *C.Metadata) (net.Conn, error) {
+				a, b := net.Pipe()
+				go func() { defer b.Close(); rxTLSServer(0)(b) }()
+				return a, nil
+			}, 100)
+			f, _ := rxFbGroup(t, rxRelayOpt, first, second)
+			conn, err := f.DialContext(context.Background(), rxMeta(t))
+			require.NoError(t, err)
+			defer conn.Close()
+			got, err := rxExchangeTLS(t, conn, rxClientHello(false, 0), 0, 3*time.Second)
+			require.NoError(t, err)
+			require.Equal(t, rxServerHello, got)
+		})
+	}
 }

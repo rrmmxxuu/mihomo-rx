@@ -983,88 +983,42 @@ Codex 对 23bcee9c 和 0f18ebd2 的审计测试（原样断言错误行为）改
 - 在 pmtu 场景，url-test 的常规测速多半也是小响应，可能照常通过。这时第一个条件不起作用，只能靠确认窗口里的接力证据。确认窗口里成员是 suspect，新连接从后位开始，所以这段时间里的证据可能很少。
 - 没有加第二轮确认。保留下来的证据会在下一条证据到来时触发新的验证；验证本身照旧可能因为探测通过而被判为 refuted。按要求只改了确认门。
 
-## 17. 确认和回归时，加一次对真实目标的 TLS 握手（rx8h，PMTU）
+## 18. 第 2 层卡顿检测，影子模式（rx8h-stall）
 
 ### 问题
 
-PMTU 黑洞下，小的 204 探测能过，满大小的分段却丢了。`runConfirm` 和 `regressRound` 都只看这个 204：
-- 确认时判为 transient：回避被收回，组回到这个成员，接下来几分钟失败率 36–62%；
-- 已经降级的成员，hold 一到期，回归轮照样通过，回来后又失败。
+PMTU 黑洞和代理冻结的症状是：连接已经过了握手，发出新请求后完全没有回应。第 1 层（握手）看不到这类。需要一个只看字节计数的检测器，先只写日志，用真实流量把参数调好，再决定要不要挂动作。
 
-§16 的选项 b 在这里基本不起作用：节点自己的常规测速也是小响应，能过；确认窗口里成员是 suspect，新连接不走它，也就几乎没有新回避。
+### 设计
 
-实验室证据（pmtu-blackhole rx8g rc4 r1）：06:55:15 前后，CDN 对 甲骨文 记了 18 条以上按目标回避。一分钟后，recheck 线索触发验证，06:56:26 确认的结果是 `transient, not degraded (recheck failed twice; passing again 10s after the first evidence [520 ms]; 0 per-target avoidance(s) taken back)`。这些回避早于这一段的开始，所以一条也没收回，但也没有派上用场。
+- `component/rxstall`：纯逻辑包，不依赖 mihomo 其他部分。`Detector.Step(now, []Sample) []Event`，一次调用是一次扫描；这一次没出现的连接视为已关闭。不是并发安全的，只有一个调用方。
+- `tunnel/statistic/rx_stall.go`：每秒 `Manager.Range` 一次，读已有的原子计数器 `UploadTotal/DownloadTotal`，在 `rxMu.RLock` 下复制 Chain 和 Metadata 的 host/port，只取 TCP，交给 `Step`，把事件写日志。只有 `DefaultManager` 启动（manager.go 的 init 里一行）。Read/Write 热路径零改动。
+- 离线回放（`replay_test.go`）把录下的 `/connections` 每秒一行喂给同一个 `Step`，所以离线调的参数就是线上跑的。
+- 内存：连接状态在连接从扫描里消失时就删；known-slow 表上限 4096，最旧的先淘汰，1 小时过期。
+- 目标键（注册域名 / IPv4 /24 / IPv6 /48）与 `rxTargetKey` 规则相同，但不能 import outboundgroup（循环依赖），所以在包里重写了一份，用表格测试固定。
 
-### 修改
+### 规则与参数（`rxstall.Params`，默认值）
 
-1. **回避记录样本**（rx_degrade.go `memberProof`，rx_relay.go `settle`）
-   - 新增 `avoidAddr`：目标 → 成员 → 一个具体的 host:port。和 `avoid` 的条目一一对应，只记域名目标。
-   - 样本来自接力，而且只在赢家的 ServerHello 赢了竞速（`rxCommitValid`，说明目标确实是 TLS）时才记，用的是原连接的域名和端口（`rxShakeAddr`）。直接定路（`settleLate`，首包可能根本不是 TLS）和 IP 目标都不记。
-   - 生命周期跟着回避走：淘汰、过期或成员消失（`pruneAvoidLocked`）、收回（`unavoidLocked`）时一起删；查找时还会再核对回避是否仍然有效。条目数不会超过 `avoid`（rxMaxTargets）。
-   - 不延续：重载时 `rx_carry.go` 只带回避，不带样本，没有改。新组里这些回避没有样本，行为和 rx8g 一样。
-2. **选目标**（`shakeAddrLocked`）：在成员仍然有效（10 min TTL 内）的按目标回避里，**域名目标至少 `rxEscalateTargets` = 2 个**时，取最新一条带样本的；否则不握手。包括确认窗口之前、这一段开始之前的回避。只有一个域名时不握手：那更像是一个网站封了这个成员，而不是成员本身的路径有问题（和成员线索的门槛相同）。
-3. **握手**（`rxTargetHandshake`）：经路径叶子的 `DialContext`（带测速标记）连到样本的 host:port，用 Go `crypto/tls` 客户端，SNI = 样本主机，`InsecureSkipVerify`，不发应用数据。握手完成算通过；出错或超时算失败。超时 = 探测超时（`probeTimeout`，默认 2 s）。占用组的探测名额（`s.sem`）。
-4. **确认**（`runConfirm`）：有路径的 204 通过、且有样本时，经第一个通过的路径做一次握手。
-   - 握手失败：按"仍然坏"（`stillBad`）处理，之后和"所有路径都失败"走完全一样的流程：测对照，对照通过就降级；没有对照通过，就是原来的"无法判定或没有对照"（设 `refutedAt`，不收回回避）。
-   - 握手通过：原逻辑不变（transient，或 §16 的"证据保留"）。
-5. **回归**（`regressRound`）：在锁内为每个成员取样本。叶子的 204 在 good-delay 内通过、且有样本时，在同一个名额里接着做握手。
-   - 握手失败：这一轮算失败（`regPasses` 清零、`lastBad` 更新），记一条 Info；
-   - 握手通过：原逻辑不变。
-6. 每次确认、每个成员每轮回归最多一次握手。没有新的状态机和定时器。没有样本时，代码路径和 rx8g 一样（日志也逐字相同）。
+- U（TU = 4 s）：连接之前收到过数据（down > 0），之后 up 增长（新请求），up 停止增长 ≥ TU 且 down 完全没增长，报 `unanswered`，每段只报一次，Wait = 现在 − 请求开始。
+- 报过 unanswered 之后 down 又增长，报 `late-answer`，并把 host:port 标记为 known-slow（1 小时）。known-slow 的 unanswered 带 KnownSlow=true，不进聚合。
+- 等待中的连接消失（等待 ≥ TU）报 `closed-unanswered`。
+- 观察事件 `closed-after-short-reply`：请求之后只下载了不到 16 KiB，然后静默 ≥ TU 才消失。不进聚合。
+- 聚合：成员键 = Chains 去掉叶子后用 "/" 连接。30 s 窗口内、KnownSlow=false 的 unanswered，按成员键统计不同目标：域名 ≥ 2 或 IP 前缀 ≥ 3，报一次 `aggregate`；窗口完全清空前不再报。
+- 首次看到的连接，以当时的 up/down 作为基线，不报事件。
 
 ### 日志
 
-- 确认时降级：`fb: m1 degraded (test cue, verified: 1/1 failed [failed], control m2 80 ms; still failing 10s after the first evidence [120 ms, handshake cdn.b.example:443 failed: context deadline exceeded], control m2 80 ms), back in 20s at the earliest (...)`
-- 确认时 transient（握手通过）：`fb: m1 transient, not degraded (test cue; passing again 10s after the first evidence [120 ms, handshake cdn.b.example:443 ok]; 0 per-target avoidance(s) taken back)`
-- 没有对照通过（Debug）：`fb: m1 test cue, confirm undecidable or no control passed (120 ms, handshake cdn.b.example:443 failed: ...): not degraded`
-- 回归轮（Info，每个成员每轮最多一条）：`fb: m1 round on m1 failed: the probe passed (120 ms), the handshake with cdn.b.example:443 did not (context deadline exceeded)`
-- 实验室里可以 grep `handshake`。
+前缀 `[SmartLite] stall:`。逐连接事件 Info，每分钟最多 30 条，超出的下一分钟开头记一行 `suppressed N events`；known-slow 和 `closed-after-short-reply` 写 Debug。聚合事件 Info：`<成员键> N connections to K targets unanswered (shadow)`。日志只含 host:port、链路、等待时间，不含源地址。`SMARTLITE_STALL=off` 关闭（启动时读一次）。
 
-### 测试（rx_pmtu_test.go）
+### 测试
 
-夹具 `rxPMTUTarget`：真实的 `crypto/tls` 服务端（自签证书），在 TCP 上。坏的时候，服务端每次写只放过前 512 字节，其余丢掉：客户端收到 flight 的开头，之后什么都没有，握手超时（测试里把超时设为 300 ms）。它记录每个 ClientHello 的 SNI 和节点每次拨号的目的地。证据在 cue 之前 70 s 记录：比一分钟的成员线索窗口更早，和实验室一样。
+- rxstall：PMTU 类（unanswered + closed-unanswered）、长上传不报、握手阶段不报、首个样本基线、长轮询学习 known-slow 且不进聚合、known-slow 表上限和过期、聚合（2 个域名、同一注册域名不报、3 个 IP、同 /24 不报、按成员分开、窗口过期、报后不重复）、短回复关闭、非 TCP 忽略、状态释放、目标键对照表、Benchmark。
+- statistic：假 tracker 驱动采样产生事件（UDP 被忽略、消失时 closed-unanswered）、`SMARTLITE_STALL=off`、启停、限速。
+- `TestReplay`：`go test ./component/rxstall -run TestReplay -count=1 -args -trace <jsonl> [-tu 4s] [-window 30s]`。
 
-| 测试 | 内容 |
-|---|---|
-| TestRXPMTUConfirmDegrades | 204 通过、握手失败、对照通过：降级，回避保留，没有 transient；探测顺序 [m1, m2]，一次握手，SNI 是最新的目标，拨号带测速标记 |
-| TestRXPMTUConfirmNoControl | 握手失败、对照也失败：不降级、不 transient，`refutedAt` 已设，回避保留 |
-| TestRXPMTUConfirmTransientHandshakeOK（反例） | 握手通过：和 rx8g 一样判为 transient |
-| TestRXPMTUConfirmNoSample（反例） | 只有裸 IP 证据（带地址的前缀键也不存）、只有一个域名、域名没有样本、没有证据：都不握手，日志和 rx8g 逐字相同 |
-| TestRXPMTURegressHeld | 降级后 204 通过但路径仍坏：3 分钟的回归轮都不回来，每轮一次握手；修好后按正常的 5 轮回来 |
-| TestRXPMTURegressHandshakeOK（反例） | 握手一直通过：回来的时间、探测次数和"没有证据""只有裸 IP 证据"完全相同 |
-| TestRXPMTUSampleFromRelay | 真实接力：ServerHello 竞速记下 `www.example.com:8443`；IP 目标、直接定路（HTTP 首包）不记 |
-| TestRXPMTUSampleLifetime | 样本随回避收回、过期、成员消失、淘汰一起删 |
-| TestRXPMTUCarryNoSample | 重载：回避延续，样本不延续；新组不握手，判为 transient |
+### 未验证
 
-场景测试的夹具：blip（rx_blip_test.go）和 12-10 回放（rx_outage_test.go）用的假 TLS 服务端只回一个固定的 ServerHello，真实的 `crypto/tls` 客户端不接受（`server chose an unconfigured cipher suite`）。所以这两个夹具的握手改成和探测一样，按场景里成员的好坏回答（成员要么整体正常，要么整体黑洞）。改了之后，blip A 8 s / AB 8 s / A 20 s / AB 20 s、flap、12-10 回放的数字和 §13、§14 的表完全相同；握手次数分别是 2、6、6、18、0、3（日志里有）。
-
-红 → 绿：
-- 在 d395be2e 上，新测试编译不过（`memberProof` 多了参数）。
-- 只加了样本存储、没有改判定时：ConfirmDegrades、ConfirmNoControl、ConfirmTransientHandshakeOK、RegressHeld（第 4 轮就回来了，就是这个缺陷）、RegressHandshakeOK 失败；反例和存储测试通过。
-- 加上判定后全部通过。
-
-变异检查（逐一改动、跑测试、按 sha256 恢复）：
-
-| 撤回 | 失败的测试 |
-|---|---|
-| 确认不握手 | ConfirmDegrades、ConfirmNoControl、ConfirmTransientHandshakeOK（反例 NoSample、Regress* 通过） |
-| 回归不握手 | RegressHeld、RegressHandshakeOK（确认相关测试通过） |
-| 握了手但判定不用结果 | ConfirmDegrades、ConfirmNoControl |
-| 一个域名也握手 | ConfirmNoSample/one domain、SampleLifetime |
-| 前缀键也存样本 | ConfirmNoSample/bare-IP |
-| 直接定路也记样本 | SampleFromRelay/direct commit |
-| 收回时不删样本 | SampleLifetime |
-| 淘汰时不删样本 | SampleLifetime |
-
-`go vet` 通过；`go test -race -count=1 ./adapter/outboundgroup/ ./tunnel/...` 全部通过。
-
-### 未验证 / 疑点
-
-- 实验室未跑（由协调方负责）。真实节点（VLESS Reality + Vision）上握手要多久、PMTU 下是不是一定失败，都没有测过。
-- **10 分钟后又只看 204**：降级期间没有流量走这个成员，回避不会刷新。最后一条证据过了 10 min 以后，回归又只看 204。PMTU 持续超过约 10 min 时，成员仍会回来、再失败、再验证（这时退避会升级）。没有让失败的握手续期回避：那是新机制。
-- **超时 2 s**：健康但慢的成员（204 接近 2×good-delay），握手可能超时，确认时会降级而不是 transient。回归轮要求 204 ≤ good-delay，影响小一些。
-- **目标本身封了这个成员**（地理封锁、IP 段封锁）：至少要 2 个域名回避才会握手。但如果最新的那个目标正好被封，确认会降级、回归回不来，直到这条回避过期（最多 10 min）。
-- **对照只测 204**，不对对照握手。确认时目标整体不可用（经任何成员都握不了手）会被当成这个成员坏。接力大约 10 s 前刚经救援成员连上过这个目标，所以可能性小，但没有排除。
-- 选"最新的"样本：同一时刻的两条回避，谁被选中由 map 顺序决定。不影响正确性。
-- `sampleAt` 在握手之前取，`still failing Ns` 不含握手的时间。
-- Go 1.24 起，客户端默认的 ClientHello 带 X25519MLKEM768（key share 1216 字节），ClientHello 本身超过 1.2 KB。上行方向的 PMTU 也会让握手失败，结论方向是对的，但这时失败的原因不只是证书 flight。
+- 没有在实验室或真实路由器上跑过；没有比较开启前后的 CPU 和 RSS。
+- 真实 trace 上的误报（没有对应故障日志的聚合事件）还没有逐条核对；参数没有调过。
+- stall-after-handshake（先回响应头后卡住）仍然分辨不出来，只有 `closed-after-short-reply` 这个观察信号。
+- 每秒一次的采样分辨率是 1 s，Wait 有 ±1 s 的误差。

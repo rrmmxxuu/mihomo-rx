@@ -23,6 +23,7 @@ func init() {
 	}
 
 	go DefaultManager.handle()
+	rxStallStart(DefaultManager, rxStallOff, rxStallInterval, rxStallDefaultLog) // mihomo-rx (rx8h): shadow stall detector
 }
 
 type Manager struct {

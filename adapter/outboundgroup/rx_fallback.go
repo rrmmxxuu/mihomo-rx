@@ -165,6 +165,7 @@ type rxFb struct {
 	probeTimeout     time.Duration
 	now              func() time.Time
 	probe            func(ctx context.Context, p C.Proxy, timeout time.Duration) (uint16, error)
+	handshake        func(ctx context.Context, p C.Proxy, addr string, timeout time.Duration) error // the target handshake (§17)
 	newTicker        func(d time.Duration) (<-chan time.Time, func())
 	noScheduler      bool                                          // tests drive regression rounds themselves
 	verifyDone       func()                                        // tests: called after each verification
@@ -195,6 +196,7 @@ type rxFb struct {
 	retired     bool
 	members     map[string]*rxMember
 	avoid       map[string]map[string]time.Time // target -> member name -> proven bad at
+	avoidAddr   map[string]map[string]string    // the same entries of domains: host:port of a connection that proved it (§17; not carried)
 	lastCarrier string
 	lastObserve time.Time
 	scheduling  bool
@@ -268,6 +270,7 @@ func newRXFb(f *Fallback, opt FallbackOption) *rxFb {
 		},
 		members:     map[string]*rxMember{},
 		avoid:       map[string]map[string]time.Time{},
+		avoidAddr:   map[string]map[string]string{},
 		listening:   map[*URLTest]struct{}{},
 		waiting:     map[string]map[*rxAttempt]struct{}{},
 		controlSeen: map[rxRegKey]rxMeasuredAt{},
@@ -285,6 +288,7 @@ func newRXFb(f *Fallback, opt FallbackOption) *rxFb {
 		defer cancel()
 		return adapter.RXColdProbe(ctx, p, f.testUrl, s.expected)
 	}
+	s.handshake = rxTargetHandshake
 	s.newTicker = func(d time.Duration) (<-chan time.Time, func()) {
 		t := time.NewTicker(d)
 		return t.C, t.Stop

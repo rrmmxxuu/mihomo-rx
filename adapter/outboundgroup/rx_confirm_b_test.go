@@ -24,7 +24,7 @@ func rxInnerConfirm(t *testing.T, l1, l2 *rxNode2) (*rxDegEnv, *URLTest, C.Proxy
 	e := newRXDeg(t, rxDegOpt, m1, m2).gate()
 	logs := rxCaptureFresh(t)
 	e.pr.set("l1", 0, "l2", 0, "m2", 80)
-	e.s.memberProof(m1, "a.example", m2)
+	e.s.memberProof(m1, "a.example", "", m2)
 	e.cue(m1, nil)
 	require.NotNil(t, e.member(m1).confirm)
 	e.pr.reset()
@@ -68,11 +68,11 @@ func TestRXConfirmNotTransientProofsMeanwhile(t *testing.T) {
 	e := newRXDeg(t, rxDegOpt, m1, m2).gate()
 	logs := rxCaptureFresh(t)
 	e.pr.set("m1", 0, "m2", 80)
-	e.s.memberProof(m1, "a.example", m2) // the evidence before the verification
+	e.s.memberProof(m1, "a.example", "", m2) // the evidence before the verification
 	e.cue(m1, nil)
 	require.NotNil(t, e.member(m1).confirm)
 	e.clk.Add(3 * time.Second)
-	e.s.memberProof(m1, "b.example", m2) // a connection proves it bad while the confirm waits
+	e.s.memberProof(m1, "b.example", "", m2) // a connection proves it bad while the confirm waits
 	e.pr.reset()
 	e.pr.set("m1", 120, "m2", 80)
 	e.confirm()
@@ -94,11 +94,11 @@ func TestRXConfirmTransientOtherProofs(t *testing.T) {
 	e := newRXDeg(t, rxDegOpt, m1, m2, m3).gate()
 	logs := rxCaptureFresh(t)
 	e.pr.set("m1", 0, "m2", 80)
-	e.s.memberProof(m1, "a.example", m2)
+	e.s.memberProof(m1, "a.example", "", m2)
 	e.cue(m1, nil)
 	require.NotNil(t, e.member(m1).confirm)
 	e.clk.Add(3 * time.Second)
-	e.s.memberProof(m2, "b.example", m3)
+	e.s.memberProof(m2, "b.example", "", m3)
 	e.pr.reset()
 	e.pr.set("m1", 120, "m2", 80)
 	e.confirm()

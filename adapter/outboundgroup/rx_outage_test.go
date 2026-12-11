@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -78,6 +79,16 @@ func TestRXOutageReplay20261210(t *testing.T) {
 			return 150, nil
 		}
 		return 0, fmt.Errorf("%s: timeout", p.Name())
+	}
+	// the target handshake (§17) as the probe: a member is up or blackholed, wholly (the
+	// harness's TLS server answers a canned ServerHello no crypto/tls client accepts)
+	var shakes atomic.Int32
+	e.s.handshake = func(_ context.Context, p C.Proxy, _ string, _ time.Duration) error {
+		shakes.Add(1)
+		if o.alive(memberOf[p.Name()], clk.Now()) {
+			return nil
+		}
+		return fmt.Errorf("%s: timeout", p.Name())
 	}
 	e.s.verifyDone = nil
 	logs := rxCaptureLogs(t)
@@ -154,6 +165,7 @@ func TestRXOutageReplay20261210(t *testing.T) {
 	t.Logf("connections %d, failed %d, first rescued %v after the outage, group off 甲骨文 %v after it, 优化线路 carried %d",
 		len(samples), failures, firstRescue, stopOracle, optUse)
 	t.Logf("switches:\n  %s", strings.Join(switches, "\n  "))
+	t.Logf("target handshakes %d", shakes.Load())
 
 	assert.Equal(t, 0, failures, "no connection fails")
 	assert.Equal(t, time.Duration(0), firstRescue, "the first connection after the outage is rescued")

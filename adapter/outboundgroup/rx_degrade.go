@@ -39,9 +39,19 @@ package outboundgroup
 // within good-delay); a failed round or a new cue resets the count, not the hold. On
 // return the url-test member makes that node its next choice. The ticker exists only
 // while a member is degraded and stops with the configuration (RXRetire).
+//
+// Target handshake (§17): a 204 passing says nothing of full-size segments (a PMTU
+// blackhole passes it). A member still avoided for two or more domains also completes
+// one TLS handshake with the newest of those targets, through the path that passed, at
+// the confirm and in every passing regression round; failing, it is still bad.
 
 import (
+	"context"
+	"crypto/tls"
 	"fmt"
+	"net"
+	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -110,6 +120,7 @@ func (s *rxFb) markAvoidLocked(target, name string, now time.Time) {
 				}
 			}
 			delete(s.avoid, oldest)
+			delete(s.avoidAddr, oldest)
 		}
 		members = map[string]time.Time{}
 		s.avoid[target] = members
@@ -125,10 +136,21 @@ func (s *rxFb) pruneAvoidLocked(now time.Time, names map[string]struct{}) {
 			_, member := names[name]
 			if now.Sub(at) > rxTargetTTL || (names != nil && !member) {
 				delete(m, name)
+				s.unAddrLocked(t, name)
 			}
 		}
 		if len(m) == 0 {
 			delete(s.avoid, t)
+		}
+	}
+}
+
+// unAddrLocked drops the handshake sample of an avoidance entry that goes.
+func (s *rxFb) unAddrLocked(target, name string) {
+	if a := s.avoidAddr[target]; a != nil {
+		delete(a, name)
+		if len(a) == 0 {
+			delete(s.avoidAddr, target)
 		}
 	}
 }
@@ -260,7 +282,9 @@ func rxPruneProofs(proofs []rxProof, now time.Time, ttl time.Duration) []rxProof
 // member answered, m's attempts gave no reply up to the plan's deadline or failed
 // outright). m is avoided for that target for 10 minutes - not in a widespread cooldown,
 // when nobody is blamed. (The connection gave its member cue already: a proof is a cue.)
-func (s *rxFb) memberProof(m C.Proxy, target string, rescuer C.Proxy) {
+// addr is the connection's host:port when the target is a domain that answered TLS
+// (rxShakeAddr), kept with the avoidance for the target handshake (§17); "" for none.
+func (s *rxFb) memberProof(m C.Proxy, target, addr string, rescuer C.Proxy) {
 	now := s.now()
 	s.mu.Lock()
 	if s.retired {
@@ -270,6 +294,12 @@ func (s *rxFb) memberProof(m C.Proxy, target string, rescuer C.Proxy) {
 	cool := s.coolingLocked(now)
 	if !cool {
 		s.markAvoidLocked(target, m.Name(), now)
+		if addr != "" && !rxIsPrefixKey(target) {
+			if s.avoidAddr[target] == nil {
+				s.avoidAddr[target] = map[string]string{}
+			}
+			s.avoidAddr[target][m.Name()] = addr
+		}
 	}
 	s.mu.Unlock()
 	if cool {
@@ -600,6 +630,7 @@ func (s *rxFb) unavoidLocked(name string, since time.Time) int {
 	for t, members := range s.avoid {
 		if at, ok := members[name]; ok && !at.Before(since) {
 			delete(members, name)
+			s.unAddrLocked(t, name)
 			n++
 		}
 		if len(members) == 0 {
@@ -607,6 +638,29 @@ func (s *rxFb) unavoidLocked(name string, since time.Time) int {
 		}
 	}
 	return n
+}
+
+// shakeAddrLocked is the target of member name's target handshake (§17): the host:port
+// kept with its newest live per-target avoidance of a domain, once it is avoided for
+// rxEscalateTargets domains (evidence of the member, not of one site that blocks it);
+// "" for none (bare-IP targets only, or no sample: carried over a reload, say).
+func (s *rxFb) shakeAddrLocked(name string, now time.Time) string {
+	domains := 0
+	addr, newest := "", time.Time{}
+	for t, members := range s.avoid {
+		at, ok := members[name]
+		if !ok || now.Sub(at) > rxTargetTTL || rxIsPrefixKey(t) {
+			continue
+		}
+		domains++
+		if a := s.avoidAddr[t][name]; a != "" && (addr == "" || at.After(newest)) {
+			addr, newest = a, at
+		}
+	}
+	if domains < rxEscalateTargets {
+		return ""
+	}
+	return addr
 }
 
 // avoidedSinceLocked counts the targets member name was proven bad for after since.
@@ -745,6 +799,57 @@ func (s *rxFb) measureWithin(leaf C.Proxy, timeout time.Duration) (uint16, error
 	}
 	defer func() { <-s.sem }()
 	return s.probe(s.ctx, leaf, timeout)
+}
+
+// shake is one target handshake (§17) through leaf, in a probe slot of the group.
+func (s *rxFb) shake(leaf C.Proxy, addr string) error {
+	select {
+	case s.sem <- struct{}{}:
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	}
+	defer func() { <-s.sem }()
+	return s.handshake(s.ctx, leaf, addr, s.probeTimeout)
+}
+
+// rxTargetHandshake is one TLS handshake with addr (host:port, the host as SNI) through
+// node leaf, within timeout. The server's certificate flight is several KB in full-size
+// segments, which a small probe (the 204) never needs: a PMTU blackhole on the path
+// passes the probe and fails this. Only the path is tested: the certificate is not
+// verified, no application data is sent.
+func rxTargetHandshake(ctx context.Context, leaf C.Proxy, addr string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(C.WithRXProbe(ctx), timeout)
+	defer cancel()
+	md := &C.Metadata{NetWork: C.TCP}
+	if err := md.SetRemoteAddress(addr); err != nil {
+		return err
+	}
+	conn, err := leaf.DialContext(ctx, md)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	return tls.Client(conn, &tls.Config{ServerName: md.Host, InsecureSkipVerify: true}).HandshakeContext(ctx)
+}
+
+func rxShakeText(addr string, err error) string {
+	if err != nil {
+		return fmt.Sprintf("handshake %s failed: %v", addr, err)
+	}
+	return fmt.Sprintf("handshake %s ok", addr)
+}
+
+// rxShakeAddr is the host:port of a connection for the target handshake: its domain and
+// port, "" for an IP destination.
+func rxShakeAddr(m *C.Metadata) string {
+	host := strings.TrimSuffix(m.Host, ".")
+	if host == "" || m.DstPort == 0 {
+		return ""
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return ""
+	}
+	return net.JoinHostPort(host, strconv.Itoa(int(m.DstPort)))
 }
 
 type rxMeasured struct {
@@ -1011,10 +1116,28 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 		}
 		parts[i] = r.String()
 	}
+	// a passing 204 says nothing of full-size segments (a PMTU blackhole): with live
+	// per-target evidence of domains, the first passing path must also complete a
+	// handshake with the newest of those targets (§17), else the member is still bad
+	shakeFailed := false
+	if bad < len(paths) && s.ctx.Err() == nil {
+		s.mu.Lock()
+		addr := s.shakeAddrLocked(m.Name(), s.now())
+		s.mu.Unlock()
+		for _, r := range results {
+			if addr != "" && r.within(limit) {
+				err := s.shake(r.path.leaf, addr)
+				shakeFailed = err != nil
+				parts = append(parts, rxShakeText(addr, err))
+				break
+			}
+		}
+	}
+	stillBad := bad == len(paths) || shakeFailed
 	// the control again; failing, the verification's other later controls in turn
 	var ctl rxMeasured
 	var used *rxControl
-	if bad == len(paths) && s.ctx.Err() == nil {
+	if stillBad && s.ctx.Err() == nil {
 		d, err := s.measure(c.control.path.leaf)
 		ctl = rxMeasured{path: c.control.path, delay: d, err: err}
 		if ctl.within(limit) && s.stillOn(c.control.p, c.control.path, true) {
@@ -1072,13 +1195,13 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 	first := ms.badSince
 	var msg func()
 	switch {
-	case decidable && bad == len(paths) && ctlOK:
+	case decidable && stillBad && ctlOK:
 		ms.lastBad = sampleAt
 		detail := fmt.Sprintf("%s; still failing %ds after the first evidence [%s], control %s %s",
 			c.detail, int(sampleAt.Sub(first).Seconds()), strings.Join(parts, ", "), used.p.Name(), ctl)
 		s.degradeNowLocked(m, ms, c.why, detail, now)
 		return
-	case decidable && bad < len(paths) && (nodeFailing != "" || s.avoidedSinceLocked(m.Name(), c.armedAt) > 0):
+	case decidable && !stillBad && (nodeFailing != "" || s.avoidedSinceLocked(m.Name(), c.armedAt) > 0):
 		// a path passes, but the member's own evidence says otherwise (§16): not
 		// degraded, and not cleared either - its proofs, avoidances and episode stay, and
 		// no quiet period, so its next evidence verifies it again
@@ -1093,7 +1216,7 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 			log.Infoln("[SmartLite] %s: %s passing again [%s] but %s: not degraded, not a transient (%s)",
 				s.f.Name(), m.Name(), strings.Join(parts, ", "), strings.Join(against, ", "), c.why)
 		}
-	case decidable && bad < len(paths):
+	case decidable && !stillBad:
 		// bad, but not for long: no re-verification quiet (a flapping member is cued
 		// again by its next evidence); its proofs and per-target avoidances belonged to
 		// this blip
@@ -1399,6 +1522,7 @@ func (s *rxFb) regressRound() bool {
 		return true
 	}
 	var degraded []C.Proxy
+	var addrs []string // their target handshakes (§17), "" for none
 	current := make(map[string]struct{}, len(proxies))
 	for _, p := range proxies {
 		current[p.Name()] = struct{}{}
@@ -1408,6 +1532,7 @@ func (s *rxFb) regressRound() bool {
 			}
 			m.lastRound = now
 			degraded = append(degraded, p)
+			addrs = append(addrs, s.shakeAddrLocked(p.Name(), now))
 		}
 	}
 	// members that left the group (or were replaced by a provider update) keep no
@@ -1429,20 +1554,30 @@ func (s *rxFb) regressRound() bool {
 	// front members first: a probe slot of the group is taken in order before the
 	// member's probe starts (at most two of the group run at once)
 probes:
-	for _, p := range degraded {
+	for i, p := range degraded {
 		select {
 		case s.sem <- struct{}{}:
 		case <-s.ctx.Done():
 			break probes
 		}
-		p := p
+		p, addr := p, addrs[i]
 		path := s.firstPath(p)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			d, err := s.probe(s.ctx, path.leaf, s.probeTimeout)
+			r := rxMeasured{path: path, delay: d, err: err}
+			if addr != "" && r.within(s.goodDelay) && s.ctx.Err() == nil {
+				// a passing 204 says nothing of full-size segments (§17): the round passes
+				// only with the target handshake too, in the same probe slot
+				if err := s.handshake(s.ctx, path.leaf, addr, s.probeTimeout); err != nil && s.ctx.Err() == nil {
+					r.err = err
+					log.Infoln("[SmartLite] %s: %s round on %s failed: the probe passed (%d ms), the handshake with %s did not (%v)",
+						s.f.Name(), p.Name(), path.leaf.Name(), d, addr, err)
+				}
+			}
 			<-s.sem
-			s.regressResult(p, path, rxMeasured{path: path, delay: d, err: err}, gen, proxies)
+			s.regressResult(p, path, r, gen, proxies)
 		}()
 	}
 	wg.Wait()

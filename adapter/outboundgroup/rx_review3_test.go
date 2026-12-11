@@ -346,7 +346,7 @@ func TestRXCarryAvoidanceLateMember(t *testing.T) {
 	r := newRXReload(t)
 	a := rxLeaf("a", rxRefused, 100)
 	old := r.install(r.gen(rxDegOpt, a, rxLeaf("b", rxRefused, 100)))
-	old.s.memberProof(a, "x.example", old.f.GetProxies(false)[1])
+	old.s.memberProof(a, "x.example", "", old.f.GetProxies(false)[1])
 	next := r.install(r.gen(rxDegOpt, rxLeaf("b", rxRefused, 100)))
 	require.True(t, rxAvoided(next.s, a, "x.example"))
 	next.s.observe(next.f.GetProxies(false)) // only b: a's active entries would be pruned

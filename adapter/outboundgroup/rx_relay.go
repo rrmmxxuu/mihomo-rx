@@ -1008,7 +1008,7 @@ func (c *rxRelayConn) commitLocked(w *rxAttempt, mode rxCommitMode, now time.Tim
 		case mode != rxCommitValid || recs == nil:
 		case len(witnesses) == 0:
 			c.cue(recs, wRec, now)
-			c.settle(recs, wRec, now, now)
+			c.settle(recs, wRec, now, now, true)
 		default: // the witnesses' cues when their budgets are over (or, all done, earlier)
 			if d := earlyAt.Sub(time.Now()); d > 0 {
 				time.AfterFunc(d, c.cueWitnessed)
@@ -1091,7 +1091,7 @@ func (c *rxRelayConn) witnessDone(a *rxAttempt, proven bool, err error) {
 				if cues != nil {
 					cues()
 				}
-				c.settle(wit.recs, wit.w, wit.commitAt, wit.commitAt)
+				c.settle(wit.recs, wit.w, wit.commitAt, wit.commitAt, true)
 				c.drop()
 			}
 		}
@@ -1140,8 +1140,10 @@ func (c *rxRelayConn) cue(recs []rxRec, w rxRec, tw time.Time) {
 	}
 }
 
-// settle hands out the proofs of a fixed winner and logs a relay.
-func (c *rxRelayConn) settle(recs []rxRec, w rxRec, commitAt, tw time.Time) {
+// settle hands out the proofs of a fixed winner and logs a relay. hello: the winner's
+// ServerHello won the race (the target speaks TLS), so the connection's host:port may
+// serve the target handshake (§17); a direct commit's first bytes may be anything.
+func (c *rxRelayConn) settle(recs []rxRec, w rxRec, commitAt, tw time.Time, hello bool) {
 	proven := rxProven(recs, w, tw)
 	c.mu.Lock()
 	s := c.s
@@ -1176,8 +1178,12 @@ func (c *rxRelayConn) settle(recs []rxRec, w rxRec, commitAt, tw time.Time) {
 		}
 	}
 	// member proofs: every other member whose attempts were all proven bad
+	addr := ""
+	if hello {
+		addr = rxShakeAddr(&c.meta)
+	}
 	for _, m := range rxMembersProven(recs, w, proven) {
-		s.memberProof(m, c.target, w.cand.member)
+		s.memberProof(m, c.target, addr, w.cand.member)
 	}
 }
 
@@ -1533,7 +1539,7 @@ func (c *rxRelayConn) settleLate(late *rxLate) {
 	c.mu.Unlock()
 	tw := time.Now()
 	c.cue(late.recs, late.w, tw)
-	c.settle(late.recs, late.w, late.commitAt, tw)
+	c.settle(late.recs, late.w, late.commitAt, tw, false)
 	c.drop()
 }
 

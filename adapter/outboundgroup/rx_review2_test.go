@@ -579,10 +579,10 @@ func TestRXPlanEligibleOnly(t *testing.T) {
 	close(g)
 	e.waitVerify()
 
-	e.s.memberProof(m1, rxMetaTarget, m3)
+	e.s.memberProof(m1, rxMetaTarget, "", m3)
 	assert.Equal(t, []string{"m3"}, e.planMembers(), "avoided for the target: nowhere in its plan")
 
-	e.s.memberProof(m3, rxMetaTarget, m1)
+	e.s.memberProof(m3, rxMetaTarget, "", m1)
 	e.s.carried(m3)
 	assert.Equal(t, []string{"m3", "m1", "m2"}, e.planMembers(), "none eligible: the last carrier first, then the rest")
 }

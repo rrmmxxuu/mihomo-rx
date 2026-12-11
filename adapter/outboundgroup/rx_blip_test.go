@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,6 +33,7 @@ type rxScenarioRun struct {
 	logs     *rxLogs
 	degrades map[string]int
 	maxLevel map[string]int
+	shakes   atomic.Int32 // target handshakes (§17)
 }
 
 // offA is how long the group was not on A in [from, to).
@@ -90,6 +92,15 @@ func rxRunScenario(t *testing.T, sc rxScenario) *rxScenarioRun {
 	}
 	e.s.verifyDone = nil
 	run := &rxScenarioRun{logs: rxCaptureFresh(t), degrades: map[string]int{}, maxLevel: map[string]int{}}
+	// the target handshake (§17) as the probe: a member is up or blackholed, wholly (the
+	// harness's TLS server answers a canned ServerHello no crypto/tls client accepts)
+	e.s.handshake = func(_ context.Context, p C.Proxy, _ string, _ time.Duration) error {
+		run.shakes.Add(1)
+		if sc.down(p.Name(), at()) {
+			return fmt.Errorf("%s: timeout", p.Name())
+		}
+		return nil
+	}
 
 	sites := []string{"www.youtube.com", "github.com", "www.google.com", "x.com", "api.openai.com", "www.reddit.com", "claude.ai"}
 	for i := 0; at() < sc.dur; i++ {
@@ -162,8 +173,8 @@ func (r *rxScenarioRun) summary(t *testing.T, blips []time.Duration, d time.Dura
 			s, r.offA(s, s+140*time.Second), r.on("B", s, s+140*time.Second), r.on("C", s, s+140*time.Second),
 			r.backOnA(s+d)-(s+d)))
 	}
-	t.Logf("connections %d, failed %d, degrades %v, max backoff %v\n  %s",
-		r.conns, r.failed, r.degrades, r.maxLevel, strings.Join(parts, "\n  "))
+	t.Logf("connections %d, failed %d, degrades %v, max backoff %v, target handshakes %d\n  %s",
+		r.conns, r.failed, r.degrades, r.maxLevel, r.shakes.Load(), strings.Join(parts, "\n  "))
 }
 
 func rxBlipStarts(first, every time.Duration, n int) []time.Duration {

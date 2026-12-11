@@ -16,7 +16,7 @@ func TestRXConfirmTransient(t *testing.T) {
 	e := newRXDeg(t, rxDegOpt, m1, m2).gate()
 	logs := rxCaptureFresh(t)
 	e.pr.set("m1", 0, "m2", 80)
-	e.s.memberProof(m1, "a.example", m2) // the evidence: a proof, then the cue
+	e.s.memberProof(m1, "a.example", "", m2) // the evidence: a proof, then the cue
 	e.cue(m1, nil)
 	st := e.member(m1)
 	assert.NotEqual(t, rxDegraded, st.state, "not degraded at the verification")
@@ -80,7 +80,7 @@ func TestRXConfirmBypass(t *testing.T) {
 	m3, m4 := rxLeaf("m3", rxRefused, 100), rxLeaf("m4", rxRefused, 100)
 	e2 := newRXDeg(t, rxDegOpt, m3, m4).gate()
 	e2.pr.set("m3", 0, "m4", 80)
-	e2.s.memberProof(m3, "a.example", m4)
+	e2.s.memberProof(m3, "a.example", "", m4)
 	e2.cue(m3, nil)
 	e2.pr.set("m3", 100)
 	e2.confirm() // transient

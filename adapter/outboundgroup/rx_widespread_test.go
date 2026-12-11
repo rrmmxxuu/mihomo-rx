@@ -307,10 +307,10 @@ func TestRXWidespreadCooldown(t *testing.T) {
 	t.Run("nobody is blamed meanwhile", func(t *testing.T) {
 		e := newRXCoolEnv(t)
 		e.cue(e.m1, nil)
-		e.s.memberProof(e.m1, "x.example", e.m2)
+		e.s.memberProof(e.m1, "x.example", "", e.m2)
 		assert.False(t, rxAvoided(e.s, e.m1, "x.example"))
 		e.clk.Add(rxWidespreadCooldown)
-		e.s.memberProof(e.m1, "x.example", e.m2)
+		e.s.memberProof(e.m1, "x.example", "", e.m2)
 		assert.True(t, rxAvoided(e.s, e.m1, "x.example"))
 	})
 	t.Run("verifications queued before the verdict are dropped", func(t *testing.T) {

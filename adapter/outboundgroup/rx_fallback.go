@@ -164,12 +164,16 @@ type rxFb struct {
 	now              func() time.Time
 	probe            func(ctx context.Context, p C.Proxy, timeout time.Duration) (uint16, error)
 	newTicker        func(d time.Duration) (<-chan time.Time, func())
-	noScheduler      bool                            // tests drive regression rounds themselves
-	verifyDone       func()                          // tests: called after each verification
-	checkDone        func()                          // tests: called after each cooldown check
-	after            func(d time.Duration, f func()) // time.AfterFunc; tests drive confirms themselves
-	degradeConfirm   time.Duration                   // rxDegradeConfirm; 0: no confirm gate (tests)
-	fixedHold        bool                            // tests: recover-hold and recover-checks for every degrade, backoff window backoffWindow (rx8 before §13)
+	noScheduler      bool                                          // tests drive regression rounds themselves
+	verifyDone       func()                                        // tests: called after each verification
+	checkDone        func()                                        // tests: called after each cooldown check
+	after            func(d time.Duration, f func()) (stop func()) // time.AfterFunc; tests drive confirms themselves
+	degradeConfirm   time.Duration                                 // rxDegradeConfirm; 0: no confirm gate (tests)
+	coolGen          atomic.Uint64                                 // bumped when a widespread cooldown starts: results begun before are void
+	confirmStop      func()                                        // the group's one confirm timer (earliest pending confirm), nil: none
+	confirmAt        time.Time
+	confirmTok       uint64
+	fixedHold        bool // tests: recover-hold and recover-checks for every degrade, backoff window backoffWindow (rx8 before §13)
 	regressParallel  int
 	reverifyQuiet    time.Duration
 	memberProofTTL   time.Duration
@@ -255,12 +259,15 @@ func newRXFb(f *Fallback, opt FallbackOption) *rxFb {
 		cooldown:         rxWidespreadCooldown,
 		checkEvery:       rxCooldownCheckEvery,
 		degradeConfirm:   rxDegradeConfirm,
-		after:            func(d time.Duration, f func()) { time.AfterFunc(d, f) },
-		members:          map[string]*rxMember{},
-		avoid:            map[string]map[string]time.Time{},
-		listening:        map[*URLTest]struct{}{},
-		waiting:          map[string]map[*rxAttempt]struct{}{},
-		controlSeen:      map[rxRegKey]rxMeasuredAt{},
+		after: func(d time.Duration, f func()) func() {
+			t := time.AfterFunc(d, f)
+			return func() { t.Stop() }
+		},
+		members:     map[string]*rxMember{},
+		avoid:       map[string]map[string]time.Time{},
+		listening:   map[*URLTest]struct{}{},
+		waiting:     map[string]map[*rxAttempt]struct{}{},
+		controlSeen: map[rxRegKey]rxMeasuredAt{},
 	}
 	// §12.6: exactly 204, whatever the group's expected-status (which keeps applying to
 	// its regular tests)
@@ -298,6 +305,10 @@ func (f *Fallback) RXRetire() {
 	}
 	s.retired = true
 	s.gen++
+	if s.confirmStop != nil { // the timer's closure would hold the retired group
+		s.confirmStop()
+		s.confirmStop, s.confirmAt = nil, time.Time{}
+	}
 	inner := make([]*URLTest, 0, len(s.listening))
 	for u := range s.listening {
 		inner = append(inner, u)

@@ -130,11 +130,23 @@ func (r *rxURLTest) pruneRealFailsLocked(proxies []C.Proxy, now time.Time) {
 // one destination failing through every member only ever affects that destination.
 // Retrying connections through other members goes on meanwhile.
 func (r *rxURLTest) charge(u *URLTest, p C.Proxy, target string) {
+	r.chargeIf(u, p, target, nil)
+}
+
+// chargeIf is charge unless valid (when given) reports the blame void by now: an outer
+// fallback's cooldown started after it decided to blame (valid reads an atomic; no
+// outer lock is taken under r.mu).
+func (r *rxURLTest) chargeIf(u *URLTest, p C.Proxy, target string, valid func() bool) {
 	now := time.Now()
 	r.mu.Lock()
 	if now.Before(r.guardUntil) {
 		r.mu.Unlock()
 		log.Debugln("[SmartLite] %s: %s not blamed: widespread problem", u.Name(), p.Name())
+		return
+	}
+	if valid != nil && !valid() {
+		r.mu.Unlock()
+		log.Debugln("[SmartLite] %s: %s not blamed: the outer group's widespread cooldown started", u.Name(), p.Name())
 		return
 	}
 	group := target == ""

@@ -350,7 +350,7 @@ func TestRXCarryParsedReload(t *testing.T) {
 		e := &rxDegEnv{t: t, f: f, s: s, pr: r.pr, clk: r.clk, done: make(chan struct{}, 8)}
 		s.timing, s.noScheduler, s.now, s.probe = rxFast, true, r.clk.Now, r.pr.probe
 		s.verifyDone = func() { e.done <- struct{}{} }
-		s.after = func(time.Duration, func()) {} // the parsed defaults, confirm on the virtual clock
+		s.after = func(time.Duration, func()) func() { return func() {} } // the parsed defaults, confirm on the virtual clock
 		t.Cleanup(func() { f.RXRetire(); s.wg.Wait() })
 		return e
 	}

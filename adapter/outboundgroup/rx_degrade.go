@@ -206,6 +206,10 @@ func (s *rxFb) observe(proxies []C.Proxy) {
 		fresh := last.Time.After(m.lastSample)
 		if fresh {
 			m.lastSample = last.Time
+			if last.Delay != 0 && last.Delay <= threshold && !m.verifying && m.state != rxDegraded &&
+				last.Time.After(m.epEnd) {
+				m.epEnd = last.Time // a passing test: earlier evidence belongs to an ended episode
+			}
 			switch {
 			case last.Delay == 0:
 				cues = append(cues, cue{p, "its test failed"})
@@ -394,7 +398,7 @@ func (s *rxFb) enqueueLocked(ms *rxMember, m C.Proxy, why string, rescuer C.Prox
 			break
 		}
 	}
-	s.vqueue = append(s.vqueue, rxVerifyJob{m: m, id: ms.verifyID, gen: s.gen, why: why, rescuer: rescuer})
+	s.vqueue = append(s.vqueue, rxVerifyJob{m: m, id: ms.verifyID, gen: s.gen, coolGen: s.coolGen.Load(), why: why, rescuer: rescuer})
 	start := s.vrunning < rxVerifyParallel
 	if start {
 		s.vrunning++
@@ -410,6 +414,72 @@ func (s *rxFb) coolingLocked(now time.Time) bool {
 }
 
 // cooling reports whether the group is in a widespread cooldown: nobody is blamed.
+// coolingGen is cooling, with the cooldown generation it was read in.
+func (s *rxFb) coolingGen() (bool, uint64) {
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.coolingLocked(now), s.coolGen.Load()
+}
+
+// coolStartLocked starts a widespread cooldown's generation: verifications and confirms
+// begun before are void, their members no longer suspect. It returns how many members
+// it cleared.
+func (s *rxFb) coolStartLocked(now time.Time) int {
+	s.coolGen.Add(1)
+	n := 0
+	for _, ms := range s.members {
+		if !ms.verifying && ms.confirm == nil {
+			continue
+		}
+		ms.verifying, ms.confirm = false, nil // its queued or running verification: dropped by the generation
+		if ms.state != rxDegraded {
+			ms.epEnd, ms.badSince, ms.lastBad = now, time.Time{}, time.Time{}
+		}
+		n++
+	}
+	s.armConfirmLocked(now)
+	return n
+}
+
+// armConfirmLocked keeps the group's one confirm timer on the earliest pending confirm
+// (none pending or retired: stopped).
+func (s *rxFb) armConfirmLocked(now time.Time) {
+	var next time.Time
+	if !s.retired {
+		for _, ms := range s.members {
+			if c := ms.confirm; c != nil && !c.running && (next.IsZero() || c.at.Before(next)) {
+				next = c.at
+			}
+		}
+	}
+	if s.confirmStop != nil && next.Equal(s.confirmAt) {
+		return
+	}
+	if s.confirmStop != nil {
+		s.confirmStop()
+		s.confirmStop = nil
+	}
+	s.confirmAt = next
+	if next.IsZero() {
+		return
+	}
+	d := next.Sub(now)
+	if d < 0 {
+		d = 0
+	}
+	s.confirmTok++
+	tok := s.confirmTok
+	s.confirmStop = s.after(d, func() {
+		s.mu.Lock()
+		if s.confirmTok == tok {
+			s.confirmStop, s.confirmAt = nil, time.Time{}
+		}
+		s.mu.Unlock()
+		s.confirmDue()
+	})
+}
+
 func (s *rxFb) cooling() bool {
 	now := s.now()
 	s.mu.Lock()
@@ -521,6 +591,7 @@ func (s *rxFb) unavoidLocked(name string, since time.Time) int {
 type rxVerifyJob struct {
 	m       C.Proxy
 	id, gen uint64
+	coolGen uint64
 	why     string
 	rescuer C.Proxy
 }
@@ -547,7 +618,7 @@ func (s *rxFb) verifyWorker() {
 		j := s.vqueue[0]
 		s.vqueue[0] = rxVerifyJob{}
 		s.vqueue = s.vqueue[1:]
-		if s.coolingLocked(now) { // queued before a widespread verdict: not verified now
+		if s.coolingLocked(now) || j.coolGen != s.coolGen.Load() { // queued before a widespread verdict: not verified now
 			if ms := s.peekLocked(j.m); ms != nil && ms.verifyID == j.id {
 				ms.verifying = false
 			}
@@ -559,7 +630,7 @@ func (s *rxFb) verifyWorker() {
 			continue
 		}
 		s.mu.Unlock()
-		s.verify(j.m, j.id, j.gen, j.why, j.rescuer)
+		s.verify(j.m, j.id, j.gen, j.coolGen, j.why, j.rescuer)
 	}
 }
 
@@ -662,7 +733,7 @@ func (r rxMeasured) String() string {
 
 // --- verification -------------------------------------------------------------------
 
-func (s *rxFb) verify(m C.Proxy, id, gen uint64, why string, rescuer C.Proxy) {
+func (s *rxFb) verify(m C.Proxy, id, gen, cg uint64, why string, rescuer C.Proxy) {
 	if s.verifyDone != nil {
 		defer s.verifyDone()
 	}
@@ -683,6 +754,7 @@ func (s *rxFb) verify(m C.Proxy, id, gen uint64, why string, rescuer C.Proxy) {
 		}()
 	}
 	wg.Wait()
+	sampleAt := s.now() // m's own samples: the controls after them may take a while
 	bad := 0
 	for _, r := range results {
 		if !r.within(limit) {
@@ -710,8 +782,15 @@ func (s *rxFb) verify(m C.Proxy, id, gen uint64, why string, rescuer C.Proxy) {
 	now := s.now()
 	s.mu.Lock()
 	ms := s.peekLocked(m)
-	if ms == nil || ms.verifyID != id {
+	if ms == nil || ms.verifyID != id || s.coolGen.Load() != cg {
+		if ms != nil && ms.verifyID == id {
+			ms.verifying = false
+		}
+		void := s.coolGen.Load() != cg
 		s.mu.Unlock()
+		if void {
+			log.Debugln("[SmartLite] %s: %s %s: verification void, a widespread cooldown started meanwhile", s.f.Name(), m.Name(), why)
+		}
 		return
 	}
 	ms.verifying = false
@@ -726,9 +805,12 @@ func (s *rxFb) verify(m C.Proxy, id, gen uint64, why string, rescuer C.Proxy) {
 		// compare with says nothing about the others)
 		widespread := decidable && confirmed && control == nil && len(controls)+peers > 0 &&
 			s.gen == gen && !s.retired && s.ctx.Err() == nil
-		coolStarts, taken := false, 0
+		coolStarts, taken, cleared := false, 0, 0
 		if widespread {
 			coolStarts = !s.coolingLocked(now)
+			if coolStarts {
+				cleared = s.coolStartLocked(now)
+			}
 			s.coolUntil = now.Add(s.cooldown)
 			s.lastCheck = now // the verification checked the later members just now
 			taken = s.unavoidLocked(m.Name(), now.Add(-s.memberProofTTL))
@@ -751,8 +833,8 @@ func (s *rxFb) verify(m C.Proxy, id, gen uint64, why string, rescuer C.Proxy) {
 		}
 		switch {
 		case coolStarts:
-			log.Infoln("[SmartLite] %s: widespread cooldown for %ds: no verification and no blame unless a later member passes a check (%d avoidance(s) of %s taken back)",
-				s.f.Name(), int(s.cooldown.Seconds()), taken, m.Name())
+			log.Infoln("[SmartLite] %s: widespread cooldown for %ds: no verification and no blame unless a later member passes a check (%d avoidance(s) of %s taken back, %d pending verification(s) or confirm(s) dropped)",
+				s.f.Name(), int(s.cooldown.Seconds()), taken, m.Name(), cleared)
 		case widespread:
 			log.Debugln("[SmartLite] %s: widespread cooldown extended (%d avoidance(s) of %s taken back)", s.f.Name(), taken, m.Name())
 		}
@@ -763,19 +845,26 @@ func (s *rxFb) verify(m C.Proxy, id, gen uint64, why string, rescuer C.Proxy) {
 		parts[i] = r.String()
 	}
 	detail := fmt.Sprintf("verified: %d/%d failed [%s], control %s %s", bad, len(paths), strings.Join(parts, ", "), control.p.Name(), controlRes)
-	if ms.badSince.IsZero() {
-		ms.badSince = now
+	if ms.badSince.IsZero() || sampleAt.Before(ms.badSince) {
+		ms.badSince = sampleAt
 	}
-	ms.lastBad = now
-	if due := ms.badSince.Add(s.degradeConfirm); s.degradeConfirm > 0 && now.Before(due) {
-		// the gate: degraded only if still bad at due; suspect until then, so new
-		// connections start after it (the relay protects every connection anyway)
+	ms.lastBad = sampleAt
+	if due := ms.badSince.Add(s.degradeConfirm); s.degradeConfirm > 0 && sampleAt.Before(due) {
+		// the gate: degraded only if still bad at due, by a sample of its own taken
+		// then (a failing sample from before due, the controls having taken until
+		// after it, is measured again at once); suspect until then, so new connections
+		// start after it (the relay protects every connection anyway)
+		at := due
+		if at.Before(now) {
+			at = now
+		}
 		ms.verifying = true
-		ms.confirm = &rxConfirm{id: id, gen: gen, why: why, paths: paths, control: *control, at: due, detail: detail}
+		ms.confirm = &rxConfirm{id: id, gen: gen, coolGen: cg, why: why, paths: paths, control: *control,
+			controls: controls, at: at, detail: detail}
+		s.armConfirmLocked(now)
 		s.mu.Unlock()
 		log.Infoln("[SmartLite] %s: %s %s, %s: degraded if still failing in %ds",
-			s.f.Name(), m.Name(), why, detail, rxCeilSeconds(due.Sub(now)))
-		s.after(due.Sub(now), s.confirmDue)
+			s.f.Name(), m.Name(), why, detail, rxCeilSeconds(at.Sub(now)))
 		return
 	}
 	s.degradeNowLocked(m, ms, why, detail, now)
@@ -812,13 +901,15 @@ func (s *rxFb) degradeNowLocked(m C.Proxy, ms *rxMember, why, detail string, now
 // rxConfirm is a degrade waiting for its confirm: the paths and the control of the
 // verification that found the member bad, measured again at.
 type rxConfirm struct {
-	id, gen uint64
-	why     string
-	paths   []rxPath
-	control rxControl
-	at      time.Time
-	detail  string
-	running bool
+	id, gen  uint64
+	coolGen  uint64
+	why      string
+	paths    []rxPath
+	control  rxControl
+	controls []rxControl // the verification's later controls: the others are tried when control fails
+	at       time.Time
+	detail   string
+	running  bool
 }
 
 // confirmDue starts the confirms that are due (from a timer, and from the group's own
@@ -843,6 +934,7 @@ func (s *rxFb) confirmDue() {
 			jobs = append(jobs, job{ms.p, ms, c})
 		}
 	}
+	s.armConfirmLocked(now)
 	s.mu.Unlock()
 	for _, j := range jobs {
 		go s.runConfirm(j.p, j.ms, j.c)
@@ -869,6 +961,7 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 		}()
 	}
 	wg.Wait()
+	sampleAt := s.now()
 	bad := 0
 	parts := make([]string, len(results))
 	for i, r := range results {
@@ -877,16 +970,33 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 		}
 		parts[i] = r.String()
 	}
+	// the control again; failing, the verification's other later controls in turn
 	var ctl rxMeasured
-	ctlOK := false
+	var used *rxControl
 	if bad == len(c.paths) && s.ctx.Err() == nil {
 		d, err := s.measure(c.control.path.leaf)
 		ctl = rxMeasured{path: c.control.path, delay: d, err: err}
-		ctlOK = ctl.within(limit) && s.stillOn(c.control.p, c.control.path, true)
+		if ctl.within(limit) && s.stillOn(c.control.p, c.control.path, true) {
+			used = &c.control
+		} else {
+			others := make([]rxControl, 0, len(c.controls))
+			for _, o := range c.controls {
+				if o.p != c.control.p {
+					others = append(others, o)
+				}
+			}
+			if alt, r := s.findControl(others, limit); alt != nil {
+				used, ctl = alt, r
+			}
+		}
 	}
-	decidable := rxIsMember(m, s.f.GetProxies(false))
+	proxies := s.f.GetProxies(false)
+	decidable := rxIsMember(m, proxies)
 	for _, p := range c.paths {
 		decidable = decidable && s.stillOn(m, p, false)
+	}
+	if used != nil && !rxIsMember(used.p, proxies) {
+		used = nil
 	}
 
 	now := s.now()
@@ -897,7 +1007,13 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 	}
 	ms.confirm = nil
 	ms.verifying = false
-	if s.gen != c.gen || s.retired || s.ctx.Err() != nil {
+	if used != nil { // the control still a usable member now: not degraded, not suspect itself
+		if cm := s.peekLocked(used.p); cm != nil && (cm.state == rxDegraded || cm.verifying) {
+			used = nil
+		}
+	}
+	ctlOK := used != nil
+	if s.gen != c.gen || s.retired || s.ctx.Err() != nil || s.coolGen.Load() != c.coolGen {
 		ms.epEnd, ms.badSince, ms.lastBad = now, time.Time{}, time.Time{}
 		s.mu.Unlock()
 		return
@@ -905,9 +1021,9 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 	first := ms.badSince
 	switch {
 	case decidable && bad == len(c.paths) && ctlOK:
-		ms.lastBad = now
+		ms.lastBad = sampleAt
 		detail := fmt.Sprintf("%s; still failing %ds after the first evidence [%s], control %s %s",
-			c.detail, int(now.Sub(first).Seconds()), strings.Join(parts, ", "), c.control.p.Name(), ctl)
+			c.detail, int(sampleAt.Sub(first).Seconds()), strings.Join(parts, ", "), used.p.Name(), ctl)
 		s.degradeNowLocked(m, ms, c.why, detail, now)
 		return
 	case decidable && bad < len(c.paths):

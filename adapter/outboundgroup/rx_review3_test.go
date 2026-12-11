@@ -2,6 +2,7 @@ package outboundgroup
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"sync/atomic"
@@ -13,6 +14,7 @@ import (
 	"github.com/metacubex/mihomo/transport/shadowsocks/shadowaead"
 	"github.com/metacubex/mihomo/transport/snell"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -175,4 +177,164 @@ func TestRXRelaySnellNoReadAfterEOF(t *testing.T) {
 		t.Fatal("a read on the Snell stream past its EOF")
 	case <-time.After(300 * time.Millisecond):
 	}
+}
+
+// §14 item 2: a cooldown starting voids a pending confirm (and its suspect state): the
+// member is not degraded during the cooldown.
+func TestRXConfirmDroppedByCooldown(t *testing.T) {
+	a := rxLeaf("a", rxRefused, 100)
+	b := rxLeaf("b", rxRefused, 100)
+	_, c := rxInner(t, "c", a)
+	e := newRXDeg(t, rxDegOpt, a, b, c).gate()
+	logs := rxCaptureFresh(t)
+	e.pr.set("a", 80, "b", 0)
+	e.cue(b, nil)
+	require.NotNil(t, e.member(b).confirm)
+
+	e.pr.set("a", 0)
+	e.cue(a, nil) // b suspect, c on a's node: widespread
+	require.True(t, e.s.cooling())
+	st := e.member(b)
+	assert.Nil(t, st.confirm, "the confirm is cancelled")
+	assert.False(t, st.verifying, "b is no longer suspect")
+	assert.Contains(t, e.planMembers(), "b")
+	logs.wait(t, "1 pending verification(s) or confirm(s) dropped)")
+
+	e.pr.reset()
+	e.pr.set("a", 80)
+	e.clk.Add(rxDegradeConfirm)
+	e.s.confirmDue()
+	e.s.wg.Wait()
+	require.True(t, e.s.cooling())
+	assert.NotEqual(t, rxDegraded, e.member(b).state, "probes %v", e.pr.callList())
+	assert.Empty(t, e.pr.callList(), "no confirm ran")
+}
+
+// §14 item 2: a verification running when a cooldown starts is void.
+func TestRXVerifyDroppedByCooldown(t *testing.T) {
+	m1, m2, m3 := rxLeaf("m1", rxRefused, 100), rxLeaf("m2", rxRefused, 100), rxLeaf("m3", rxRefused, 100)
+	e := newRXDeg(t, rxDegOpt, m1, m2, m3).gate()
+	e.pr.set("m1", 0, "m2", 0, "m3", 80)
+	g := e.pr.gate("m1")
+	e.s.cue(m1, "test cue", nil)
+	require.Equal(t, "m1", <-e.pr.entered)
+	e.s.mu.Lock()
+	e.s.coolUntil = e.clk.Now().Add(time.Minute)
+	e.s.coolStartLocked(e.clk.Now())
+	e.s.mu.Unlock()
+	close(g)
+	e.waitVerify()
+	st := e.member(m1)
+	assert.NotEqual(t, rxDegraded, st.state)
+	assert.Nil(t, st.confirm)
+	assert.False(t, st.verifying)
+}
+
+// §14 item 2: an inner charge decided before a cooldown started is dropped.
+func TestRXChargeVoidAfterCooldown(t *testing.T) {
+	l1, l2 := rxLeaf("l1", rxRefused, 100), rxLeaf("l2", rxRefused, 100)
+	u, _ := rxInner(t, "m1", l1, l2)
+	u.rx.chargeIf(u, l1, "x.example", func() bool { return false })
+	u.rx.mu.Lock()
+	n := len(u.rx.targetFails)
+	u.rx.mu.Unlock()
+	assert.Zero(t, n, "void charge: no per-target blame")
+	u.rx.chargeIf(u, l1, "x.example", func() bool { return true })
+	u.rx.mu.Lock()
+	n = len(u.rx.targetFails)
+	u.rx.mu.Unlock()
+	assert.NotZero(t, n)
+}
+
+// §14 item 3: the original control down at the confirm, another later member up: the
+// confirm uses it.
+func TestRXConfirmOtherControl(t *testing.T) {
+	a, b, c := rxLeaf("a", rxRefused, 100), rxLeaf("b", rxRefused, 100), rxLeaf("c", rxRefused, 100)
+	e := newRXDeg(t, rxDegOpt, a, b, c).gate()
+	logs := rxCaptureFresh(t)
+	e.pr.set("a", 0, "b", 80, "c", 80)
+	e.cue(a, nil)
+	require.NotNil(t, e.member(a).confirm)
+	e.pr.reset()
+	e.pr.set("b", 0)
+	e.confirm()
+	require.Equal(t, rxDegraded, e.member(a).state, "probes %v", e.pr.callList())
+	assert.Equal(t, []string{"a", "b", "c"}, e.pr.callList())
+	logs.wait(t, "still failing 10s after the first evidence [failed], control c 80 ms)")
+
+	// negative: no later member passes: not degraded
+	a2, b2, c2 := rxLeaf("a2", rxRefused, 100), rxLeaf("b2", rxRefused, 100), rxLeaf("c2", rxRefused, 100)
+	e2 := newRXDeg(t, rxDegOpt, a2, b2, c2).gate()
+	e2.pr.set("a2", 0, "b2", 80, "c2", 80)
+	e2.cue(a2, nil)
+	e2.pr.set("b2", 0, "c2", 0)
+	e2.confirm()
+	assert.NotEqual(t, rxDegraded, e2.member(a2).state)
+
+	// negative: the control passes its probe but is suspect itself by the commit
+	a3, b3 := rxLeaf("a3", rxRefused, 100), rxLeaf("b3", rxRefused, 100)
+	e3 := newRXDeg(t, rxDegOpt, a3, b3).gate()
+	e3.pr.set("a3", 0, "b3", 80)
+	e3.cue(a3, nil)
+	e3.s.mu.Lock()
+	e3.s.memberLocked(b3).verifying = true
+	e3.s.mu.Unlock()
+	e3.confirm()
+	assert.NotEqual(t, rxDegraded, e3.member(a3).state, "no usable control at the commit")
+}
+
+// §14 item 4: the gate is judged on the member's own sample time. The member failed at
+// its sample, the serial controls then took 12 s, the member was up again at 8 s: not
+// degraded at once; the confirm measures it again.
+func TestRXGateOnOwnSample(t *testing.T) {
+	a := rxLeaf("a", rxRefused, 100)
+	members := []C.Proxy{a}
+	for _, name := range []string{"b", "c", "d", "e", "f", "g", "rescue"} {
+		members = append(members, rxLeaf(name, rxRefused, 100))
+	}
+	e := newRXDeg(t, rxDegOpt, members...).gate()
+	start := e.clk.Now()
+	e.s.probe = func(_ context.Context, p C.Proxy, timeout time.Duration) (uint16, error) {
+		switch p.Name() {
+		case "a":
+			if e.clk.Now().Sub(start) >= 8*time.Second {
+				return 80, nil
+			}
+			return 0, errors.New("a briefly down")
+		case "rescue":
+			return 80, nil
+		default:
+			e.clk.Add(timeout)
+			return 0, context.DeadlineExceeded
+		}
+	}
+	e.cue(a, nil)
+	require.GreaterOrEqual(t, e.clk.Now().Sub(start), 10*time.Second)
+	st := e.member(a)
+	require.NotEqual(t, rxDegraded, st.state, "a already healthy when the controls finished")
+	require.NotNil(t, st.confirm)
+	assert.Equal(t, e.clk.Now(), st.confirm.at, "its failing sample older than the gate: measured again at once")
+	assert.Equal(t, start, st.lastBad, "the bad time ends at its own sample")
+	e.confirm()
+	assert.Equal(t, rxGood, e.member(a).state, "a transient")
+}
+
+// §14 item 4: a passing regular test ends the evidence episode: a cue record from
+// before it does not date the next episode back.
+func TestRXPassEndsEpisode(t *testing.T) {
+	m1, m2 := rxLeaf("m1", rxRefused, 100), rxLeaf("m2", rxRefused, 100)
+	e := newRXDeg(t, rxDegOpt, m1, m2).gate()
+	e.s.memberCue(m1, "a.example", m2)
+	e.clk.Add(10 * time.Second)
+	m1.mu.Lock()
+	m1.history = append(m1.history, C.DelayHistory{Time: e.clk.Now(), Delay: 90}) // a passing regular test
+	m1.mu.Unlock()
+	e.s.observe(e.f.GetProxies(false))
+	assert.Equal(t, e.clk.Now(), e.member(m1).epEnd)
+	e.clk.Add(time.Second)
+	e.pr.set("m1", 0, "m2", 80)
+	e.cue(m1, nil)
+	st := e.member(m1)
+	assert.NotEqual(t, rxDegraded, st.state, "no bypass through the old cue")
+	assert.Equal(t, e.clk.Now(), st.badSince)
 }

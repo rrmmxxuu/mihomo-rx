@@ -1086,15 +1086,18 @@ func (c *rxRelayConn) settle(recs []rxRec, w rxRec, commitAt, tw time.Time) {
 	if len(proven) == 0 || c.target == "" || !s.genIs(c.gen) {
 		return
 	}
-	if s.cooling() { // a widespread problem: nobody is blamed (the cues still go)
+	cool, cg := s.coolingGen()
+	if cool { // a widespread problem: nobody is blamed (the cues still go)
 		log.Debugln("[SmartLite] %s: %d attempt(s) failed for %s, not blamed: widespread problem",
 			s.f.Name(), len(proven), c.target)
 		return
 	}
-	// node proofs within the winner's url-test member go to that group
+	// node proofs within the winner's url-test member go to that group (void if a
+	// cooldown starts before the inner group takes them)
+	valid := func() bool { return s.coolGen.Load() == cg }
 	for _, r := range proven {
 		if r.cand.inner != nil && r.cand.inner == w.cand.inner {
-			r.cand.inner.rx.charge(r.cand.inner, r.cand.leaf, c.target)
+			r.cand.inner.rx.chargeIf(r.cand.inner, r.cand.leaf, c.target, valid)
 		}
 	}
 	// member proofs: every other member whose attempts were all proven bad

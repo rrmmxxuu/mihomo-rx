@@ -29,12 +29,25 @@ func TestRXCarryReleasesOldGroup(t *testing.T) {
 		s := f.rx.st
 		done := make(chan struct{}, 4)
 		s.timing, s.noScheduler, s.now, s.probe = rxFast, true, r.clk.Now, r.pr.probe
-		s.degradeConfirm, s.fixedHold = 0, true // degraded at the verification (as newRXDeg)
 		s.verifyDone = func() { done <- struct{}{} }
-		r.pr.set("甲骨文", 0, "低倍率", 300)
+		// the production confirm gate, its real timer: 甲骨文 degraded at its confirm
+		r.pr.set("甲骨文", 0, "低倍率", 300, "优化", 300)
 		s.cue(f.GetProxies(false)[0], "test cue", nil)
 		<-done
+		r.clk.Add(rxDegradeConfirm)
+		s.confirmDue()
+		<-done
+		s.mu.Lock()
 		require.Equal(t, rxDegraded, s.members["甲骨文"].state)
+		s.mu.Unlock()
+		// 低倍率 waits for its confirm at the retire: the group's timer is pending
+		r.pr.set("低倍率", 0)
+		s.cue(f.GetProxies(false)[1], "test cue", nil)
+		<-done
+		s.mu.Lock()
+		require.NotNil(t, s.members["低倍率"].confirm)
+		require.NotNil(t, s.confirmStop, "a confirm timer is armed")
+		s.mu.Unlock()
 		tunnel.UpdateProxies(map[string]C.Proxy{"fb": adapter.NewProxy(f)}, map[string]P.ProxyProvider{})
 		wf, ws = weak.Make(f), weak.Make(s)
 	}()

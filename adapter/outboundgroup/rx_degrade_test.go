@@ -131,7 +131,7 @@ func newRXDeg(t *testing.T, opt FallbackOption, members ...C.Proxy) *rxDegEnv {
 	// the verification mechanics as before §13: no confirm gate, a fixed hold; e.gate()
 	// turns the production behaviour on (its confirms run on the virtual clock)
 	s.degradeConfirm, s.fixedHold = 0, true
-	s.after = func(time.Duration, func()) {}
+	s.after = func(time.Duration, func()) func() { return func() {} }
 	t.Cleanup(func() {
 		f.RXRetire()
 		s.wg.Wait()

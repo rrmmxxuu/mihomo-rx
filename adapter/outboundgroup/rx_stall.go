@@ -16,7 +16,9 @@ package outboundgroup
 // Closing (design §2.5): a degrade of M, whatever its cause, closes the connections
 // through (M, F) unanswered at the detector's last sweep and still without an answer, so
 // that their applications retry now, on the next member; a degrade moves only new
-// connections. Nothing else closes: not an avoidance, a verification, a transient.
+// connections. While M stays degraded, every sweep closes those unanswered since
+// (requests that hang later on connections opened before the degrade: HTTP/2,
+// keep-alive). Nothing else closes: not an avoidance, a verification, a transient.
 
 import (
 	"strings"
@@ -34,27 +36,47 @@ import (
 // RTO) when the path is back already (lab blip-a-8s).
 const rxStallRecheck = 8 * time.Second
 
-func init() { rxstall.SetSink(rxStallSink) }
+func init() {
+	rxstall.SetSink(rxStallSink)
+	rxstall.SetSwept(rxStallSwept)
+}
 
-// rxStallSink takes an aggregate whose group is an rx fallback of the live configuration
-// and whose member is one of the group's (by name).
+// rxStallMember resolves a pair: its group an rx fallback of the live configuration, its
+// member one of the group's (by name); nil otherwise.
+func rxStallMember(p rxstall.Pair) (*rxFb, C.Proxy) {
+	g := tunnel.Proxies()[p.Group]
+	if g == nil {
+		return nil, nil
+	}
+	f, ok := g.Adapter().(*Fallback)
+	if !ok || f.rx.st == nil {
+		return nil, nil
+	}
+	for _, m := range f.GetProxies(false) {
+		if m.Name() == p.Member {
+			return f.rx.st, m
+		}
+	}
+	return nil, nil
+}
+
+// rxStallSink takes an aggregate about a member of an rx fallback.
 func rxStallSink(e rxstall.Event) {
 	a := e.Agg
 	if e.Kind != rxstall.Aggregate || a == nil {
 		return
 	}
-	p := tunnel.Proxies()[a.Group]
-	if p == nil {
-		return
+	if s, m := rxStallMember(rxstall.Pair{Member: a.Member, Group: a.Group}); s != nil {
+		s.stalled(m, a)
 	}
-	f, ok := p.Adapter().(*Fallback)
-	if !ok || f.rx.st == nil {
-		return
-	}
-	for _, m := range f.GetProxies(false) {
-		if m.Name() == a.Member {
-			f.rx.st.stalled(m, a)
-			return
+}
+
+// rxStallSwept takes each sweep's connections unanswered (act mode only): those through
+// a member degraded in its rx fallback are closed.
+func rxStallSwept(w map[rxstall.Pair]*rxstall.Waiting) {
+	for p := range w {
+		if s, m := rxStallMember(p); s != nil {
+			s.closeDegraded(m)
 		}
 	}
 }
@@ -126,6 +148,35 @@ func (s *rxFb) closeUnanswered(m C.Proxy) {
 	if n, ts := rxstall.CloseUnanswered(rxstall.Pair{Member: m.Name(), Group: s.f.Name()}); n > 0 {
 		log.Infoln("[SmartLite] %s: closed %d unanswered connection(s) through %s (%s)", s.f.Name(), n, m.Name(), rxCapList(ts, 5))
 	}
+}
+
+// closeDegraded closes member m's connections unanswered right now if m is degraded
+// (rxStallSwept): one Info line a minute per group at most, the others Debug.
+func (s *rxFb) closeDegraded(m C.Proxy) {
+	s.mu.Lock()
+	ms := s.peekLocked(m)
+	degraded := !s.retired && ms != nil && ms.state == rxDegraded
+	s.mu.Unlock()
+	if !degraded {
+		return
+	}
+	n, ts := rxstall.CloseUnanswered(rxstall.Pair{Member: m.Name(), Group: s.f.Name()})
+	if n == 0 {
+		return
+	}
+	now := s.now()
+	s.mu.Lock()
+	info := s.closedLogAt.IsZero() || now.Sub(s.closedLogAt) >= time.Minute
+	if info {
+		s.closedLogAt = now
+	}
+	s.mu.Unlock()
+	logf := log.Debugln
+	if info {
+		logf = log.Infoln
+	}
+	logf("[SmartLite] %s: closed %d more unanswered connection(s) through %s while degraded (%s)",
+		s.f.Name(), n, m.Name(), rxCapList(ts, 5))
 }
 
 // rxCapList joins ts, n of them at most.

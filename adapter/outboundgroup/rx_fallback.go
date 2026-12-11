@@ -215,6 +215,7 @@ type rxFb struct {
 	inherited   map[string]rxMemberCarry        // member name -> state a reload carried over, not adopted yet
 	parked      map[string]map[string]time.Time // member name -> target -> carried per-target avoidance, merged when the member is first seen
 	stallAt     map[string]time.Time            // member name -> its last stall aggregate within the detector's window (rx_stall.go)
+	closedLogAt time.Time                       // the last Info line of closeDegraded (rx_stall.go)
 }
 
 func newRXFb(f *Fallback, opt FallbackOption) *rxFb {

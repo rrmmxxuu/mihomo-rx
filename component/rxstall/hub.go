@@ -5,7 +5,8 @@ package rxstall
 // here. The sampler delivers aggregates to the sink and publishes the connections
 // unanswered at its last sweep; the sink and Pending are read from other goroutines. In
 // act mode the sampler also sets the closer: a degrade closes its member's connections
-// unanswered right now (CloseUnanswered).
+// unanswered right now (CloseUnanswered), and so does every sweep after it while the
+// member is degraded (SetSwept).
 
 import (
 	"sort"
@@ -17,6 +18,7 @@ var hub struct {
 	sink    func(Event)
 	pending map[Pair]*Waiting
 	closer  func(id string, down int64) bool
+	swept   func(map[Pair]*Waiting)
 }
 
 // SetSink sets the receiver of delivered events (nil: none).
@@ -37,10 +39,23 @@ func Deliver(e Event) {
 }
 
 // Publish replaces the readable snapshot (Detector.Pending, nil: none). The map is kept,
-// not copied: the caller hands it over, nobody changes it after.
+// not copied: the caller hands it over, nobody changes it after. A snapshot that is not
+// empty is then handed to the swept function, without the hub's lock.
 func Publish(w map[Pair]*Waiting) {
 	hub.mu.Lock()
 	hub.pending = w
+	f := hub.swept
+	hub.mu.Unlock()
+	if f != nil && w != nil {
+		f(w)
+	}
+}
+
+// SetSwept sets what is told of each published snapshot that is not empty, once it is
+// readable (nil: none); it must not change the map.
+func SetSwept(f func(map[Pair]*Waiting)) {
+	hub.mu.Lock()
+	hub.swept = f
 	hub.mu.Unlock()
 }
 

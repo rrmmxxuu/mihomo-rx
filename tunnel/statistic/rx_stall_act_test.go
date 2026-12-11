@@ -191,3 +191,29 @@ func TestStallCloseClaimsOnce(t *testing.T) {
 	assert.False(t, m.rxStallClose(tr.ID(), 0))
 	assert.Equal(t, int32(1), tr.closes.Load())
 }
+
+// rx8k (closing while degraded, §20): only the act sampler publishes, so only it hands
+// its sweeps' unanswered connections to the swept function (adapter/outboundgroup closes
+// those of degraded members); shadow never does.
+func TestStallSweptActOnly(t *testing.T) {
+	for _, mode := range []string{rxStallAct, rxStallShadow} {
+		var mu sync.Mutex
+		var pairs []rxstall.Pair
+		rxstall.SetSwept(func(w map[rxstall.Pair]*rxstall.Waiting) {
+			mu.Lock()
+			defer mu.Unlock()
+			for p := range w {
+				pairs = append(pairs, p)
+			}
+		})
+		rxStallTwoDomains(t, mode)
+		rxstall.SetSwept(nil)
+		mu.Lock()
+		if mode == rxStallAct {
+			assert.Contains(t, pairs, rxstall.Pair{Member: "node", Group: "fb"}, mode)
+		} else {
+			assert.Empty(t, pairs, mode)
+		}
+		mu.Unlock()
+	}
+}

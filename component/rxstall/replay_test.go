@@ -86,6 +86,9 @@ func TestReplay(t *testing.T) {
 				sweeps++
 				samples := make([]Sample, 0, len(tl.C))
 				for _, c := range tl.C {
+					if len(c.Chains) > 0 && Builtin(c.Chains[0]) { // as the live sampler
+						continue
+					}
 					st, _ := time.Parse(time.RFC3339Nano, c.Start)
 					samples = append(samples, Sample{ID: c.ID, Up: c.Up, Down: c.Down, Start: st, Chains: c.Chains, Host: c.Host, Port: c.Port, Network: c.Net})
 				}

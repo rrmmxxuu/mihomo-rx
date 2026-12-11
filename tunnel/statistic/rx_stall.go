@@ -51,15 +51,6 @@ func rxStallStart(m *Manager, disabled bool, interval time.Duration, out rxStall
 	return func() { once.Do(func() { close(done) }) }
 }
 
-// rxStallBuiltin reports a built-in policy as the leaf of a chain.
-func rxStallBuiltin(leaf string) bool {
-	switch leaf {
-	case "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE":
-		return true
-	}
-	return false
-}
-
 type rxStallLog struct {
 	Info, Debug func(string)
 }
@@ -77,6 +68,15 @@ type rxStallSampler struct {
 }
 
 func (s *rxStallSampler) sweep(now time.Time) {
+	// no closed connection's data stays reachable from the reused buffer, and a burst's
+	// oversized buffer is let go once the sweeps are small again
+	full := s.samples[:cap(s.samples)]
+	for i := range full {
+		full[i] = rxstall.Sample{}
+	}
+	if cap(s.samples) > 256 && cap(s.samples) > 4*len(s.samples) {
+		s.samples = nil
+	}
 	s.samples = s.samples[:0]
 	s.m.Range(func(c Tracker) bool {
 		info := c.Info()
@@ -95,7 +95,7 @@ func (s *rxStallSampler) sweep(now time.Time) {
 		}
 		chains := append([]string(nil), info.Chain...)
 		info.rxMu.RUnlock()
-		if len(chains) > 0 && rxStallBuiltin(chains[0]) { // not proxied
+		if len(chains) > 0 && rxstall.Builtin(chains[0]) { // not proxied
 			return true
 		}
 		s.samples = append(s.samples, rxstall.Sample{
@@ -107,6 +107,7 @@ func (s *rxStallSampler) sweep(now time.Time) {
 	for _, e := range s.det.Step(now, s.samples) {
 		s.log.emit(now, e)
 	}
+	s.log.tick(now)
 }
 
 // rxStallLimiter writes per-connection events at most rxStallMaxLines a minute at Info;
@@ -131,11 +132,9 @@ func (l *rxStallLimiter) emit(now time.Time, e rxstall.Event) {
 		l.out.Debug(msg)
 		return
 	}
-	if l.winStart.IsZero() || now.Sub(l.winStart) >= time.Minute {
-		if l.suppressed > 0 {
-			l.out.Info(fmt.Sprintf("[SmartLite] stall: suppressed %d events", l.suppressed))
-		}
-		l.winStart, l.n, l.suppressed = now, 0, 0
+	l.tick(now)
+	if l.winStart.IsZero() {
+		l.winStart = now
 	}
 	if l.n >= rxStallMaxLines {
 		l.suppressed++
@@ -143,4 +142,16 @@ func (l *rxStallLimiter) emit(now time.Time, e rxstall.Event) {
 	}
 	l.n++
 	l.out.Info(msg)
+}
+
+// tick closes a minute's window: its suppressed count is reported once the minute is over,
+// on the next sweep, whether or not another event comes.
+func (l *rxStallLimiter) tick(now time.Time) {
+	if l.winStart.IsZero() || now.Sub(l.winStart) < time.Minute {
+		return
+	}
+	if l.suppressed > 0 {
+		l.out.Info(fmt.Sprintf("[SmartLite] stall: suppressed %d events", l.suppressed))
+	}
+	l.winStart, l.n, l.suppressed = time.Time{}, 0, 0
 }

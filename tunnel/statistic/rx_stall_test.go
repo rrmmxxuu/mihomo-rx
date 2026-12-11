@@ -167,6 +167,6 @@ func TestStallSkipsBuiltinPolicies(t *testing.T) {
 	got := lines.infos()
 	require.Len(t, got, 1)
 	assert.Contains(t, got[0], "node.example.com")
-	assert.True(t, rxStallBuiltin("PASS"))
-	assert.False(t, rxStallBuiltin("pass-through-node"))
+	assert.True(t, rxstall.Builtin("PASS"))
+	assert.False(t, rxstall.Builtin("pass-through-node"))
 }

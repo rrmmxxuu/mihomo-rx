@@ -299,6 +299,13 @@ func (s *rxFb) memberProof(m C.Proxy, target, addr string, rescuer C.Proxy) {
 				s.avoidAddr[target] = map[string]string{}
 			}
 			s.avoidAddr[target][m.Name()] = addr
+		} else if a := s.avoidAddr[target]; a != nil {
+			// the avoidance is renewed by a proof without a TLS sample: the old sample
+			// would pass for one as new as the avoidance
+			delete(a, m.Name())
+			if len(a) == 0 {
+				delete(s.avoidAddr, target)
+			}
 		}
 	}
 	s.mu.Unlock()
@@ -829,7 +836,7 @@ func rxTargetHandshake(ctx context.Context, leaf C.Proxy, addr string, timeout t
 		return err
 	}
 	defer func() { _ = conn.Close() }()
-	return tls.Client(conn, &tls.Config{ServerName: md.Host, InsecureSkipVerify: true}).HandshakeContext(ctx)
+	return tls.Client(conn, &tls.Config{ServerName: md.Host, InsecureSkipVerify: true, NextProtos: []string{"h2", "http/1.1"}}).HandshakeContext(ctx)
 }
 
 func rxShakeText(addr string, err error) string {

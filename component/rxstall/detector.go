@@ -125,6 +125,17 @@ type Detector struct {
 	order *list.List
 	agg   map[string][]aggEv
 	fired map[string]bool
+	marks [][2]string // host, port of this sweep's late answers
+}
+
+// Builtin reports a built-in policy (not a proxy) as the leaf of a chain: its connections
+// are not sampled, live or in a replay.
+func Builtin(leaf string) bool {
+	switch leaf {
+	case "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE":
+		return true
+	}
+	return false
 }
 
 func New(p Params) *Detector {
@@ -192,6 +203,8 @@ func (d *Detector) Step(now time.Time, conns []Sample) []Event {
 	var evs []Event
 	d.gen++
 	d.expireSlow(now)
+	d.expireAgg(now)
+	d.marks = d.marks[:0]
 	for i := range conns {
 		s := &conns[i]
 		if s.Network != "" && s.Network != "tcp" {
@@ -217,6 +230,11 @@ func (d *Detector) Step(now time.Time, conns []Sample) []Event {
 	for _, id := range gone {
 		evs = d.closed(evs, now, id, d.conns[id])
 		delete(d.conns, id)
+	}
+	// late answers teach known-slow from the next sweep on: every connection of this
+	// sweep is classified against the same state, whatever the sample order
+	for _, k := range d.marks {
+		d.markSlow(k[0], k[1], now)
 	}
 	return d.aggregate(evs, now)
 }
@@ -252,7 +270,7 @@ func (d *Detector) update(evs []Event, now time.Time, s *Sample, st *connState) 
 				e.Wait = now.Sub(st.pendingSince)
 				e.KnownSlow = d.isSlow(s.Host, s.Port, now)
 				evs = append(evs, e)
-				d.markSlow(s.Host, s.Port, now)
+				d.marks = append(d.marks, [2]string{s.Host, s.Port})
 			}
 			st.pending, st.emitted = false, false
 		}
@@ -292,6 +310,24 @@ func (d *Detector) closed(evs []Event, now time.Time, id string, st *connState) 
 		return append(evs, e)
 	}
 	return evs
+}
+
+// expireAgg drops window events older than the window, and with an emptied window the
+// member's fired flag, before a sweep adds its own: a new burst after a quiet window
+// fires again.
+func (d *Detector) expireAgg(now time.Time) {
+	for m, evl := range d.agg {
+		i := 0
+		for i < len(evl) && now.Sub(evl[i].at) >= d.p.Window {
+			i++
+		}
+		if i == len(evl) {
+			delete(d.agg, m)
+			delete(d.fired, m)
+		} else if i > 0 {
+			d.agg[m] = evl[i:]
+		}
+	}
 }
 
 func (d *Detector) aggregate(evs []Event, now time.Time) []Event {

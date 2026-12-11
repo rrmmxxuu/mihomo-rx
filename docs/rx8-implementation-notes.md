@@ -1003,7 +1003,7 @@ PMTU 黑洞和代理冻结的症状是：连接已经过了握手，发出新请
 - 报过 unanswered 之后 down 又增长，报 `late-answer`，并把 host:port 标记为 known-slow（1 小时）。known-slow 的 unanswered 带 KnownSlow=true，不进聚合。
 - 等待中的连接消失（等待 ≥ TU）报 `closed-unanswered`。
 - 观察事件 `closed-after-short-reply`：请求之后只下载了不到 16 KiB，然后静默 ≥ TU 才消失。不进聚合。
-- 聚合：成员键 = Chains 去掉叶子后用 "/" 连接。30 s 窗口内、KnownSlow=false 的 unanswered，按成员键统计不同目标：域名 ≥ 2 或 IP 前缀 ≥ 3，报一次 `aggregate`；窗口完全清空前不再报。
+- 聚合：成员键 = Chains 去掉叶子后用 "/" 连接。30 s 窗口内、KnownSlow=false 的 unanswered，按成员键统计不同目标：域名 ≥ 2 或 IP 前缀 ≥ 3，报一次 `aggregate`；窗口完全清空前不再报（rx8k 第六个提交起：报过之后一个窗口内不再报，之后够阈值再报，见 §20）。
 - 首次看到的连接，以当时的 up/down 作为基线，不报事件。
 
 ### 日志
@@ -1274,6 +1274,92 @@ PMTU 黑洞和代理冻结的症状是：连接已经过了握手，发出新请
 - 等待期间成员一直是 suspect，新连接先避开它，和确认窗口一样；对真正的 blip 这多了最多 8 s 的回避。
 - 重载时挂起的确认不延续（rx_carry 原有规则），再看一次也一样丢掉。
 
+### 持续卡顿再聚合、卡顿证据不被通过的验证吞掉、降级期间继续断开（第六至八个提交，实验室 pmtu-vision rx8k3）
+
+实验室（e81a3c8b 对 rx8i，成对各 12 次，`results/*pmtu-vision-rx8k3-p-r*`）：新连接失败中位数 394 对 592，离散很大（41–1108）。
+
+r11（CDN 组，t0 = 18:09:07），对照 rx.log 和代码：
+- 18:09:13 内层 url-test 测试失败 → CDN 验证 甲骨文；18:09:15 "is back"：验证的 204 通过（小包能过），走 `verify` 的驳回分支（只有 Debug，所以没有 Info 行），`refutedAt` = 18:09:15。
+- 18:09:17 聚合 `甲骨文 stalled on 2 connections to 2 targets (t002.lab, t022.lab), avoiding them` → `memberCue` ×2 → 2 个域名 → `cue`。`cue` 在再验证静默期（`rxReverifyQuiet` 60 s，自 `refutedAt` 起；改前 `rx_degrade.go:422`）里直接返回，不写日志。**线索就丢在这里**：不是冷却（没有 widespread 行），也不是 `verifying`（验证在 18:09:15 已经结束）。
+- 之后 2 分钟没有新的聚合：`fired[pair]` 只在窗口完全清空时才清，持续的卡顿每隔几秒就有新的 unanswered 进窗口，窗口一直不空。
+- 18:11:10 一次普通测试失败才验证成功 → 18:11:23 降级 → 断开 329 条，之后每 30 s 的失败从约 180 降到约 5。
+
+r3：+21 s 就降级，降级时只断开 6 条，但直到故障结束每 30 s 仍有约 30 个失败：降级那一刻空闲或已经回答的连接（降级前打开的 HTTP/2、keep-alive）下一次请求才挂住，而断开只在降级那一刻做一次。
+
+改动：
+
+1. **再聚合**（`component/rxstall/detector.go`，第六个提交）：`fired` 从 bool 改为聚合的时间。一个键聚合后一个 Window（30 s）内不再报，之后窗口里又够阈值就再报。再报只数上次报之后的事件：上次报时窗口里的事件到那时都满了 Window，已被 `expireAgg` 清掉（两处用同一个 `>= Window` 边界）。窗口清空时仍删掉 `fired`（内存）。持续卡顿于是每 30 s 聚合一次。
+2. **卡顿证据不被通过的验证吞掉**（`adapter/outboundgroup/rx_degrade.go`，第七个提交）。规则只有一条：**此刻在卡（`stalling`：此刻仍未回答的连接覆盖 ≥2 个目标，与确认门同一判定）等于一次失败的测量**。它用在引用"之前那次测量通过了"的两个地方：
+   - `verify`：`confirmed = 路径全部失败 || stalling != nil`。之后照常找 control，按确认门挂起确认（确认时卡顿单项照常 8 s 后再看一次）。细节里加 `unanswered on t002.lab, t022.lab`。没有 control 通过时照常是 widespread 冷却或 "no later member"。
+   - `cue` 的静默期：静默期只挡驳回时已经权衡过的证据。驳回时（`verify` 的驳回分支、`runConfirm` 的 default 分支：没有 control 通过或不可判定）记下 `refutedStalls`（那时成员是否在卡）。静默期内，驳回时没在卡、现在在卡，线索照常开始验证；其余情况仍被挡住。
+
+   为什么两处都要改（协调方给的两个选项，单独哪一个都救不了 r11）：
+   - 只改 `verify`：18:09:13 那次验证结束时 (甲骨文, CDN) 只有 t002 一个目标未回答（t022 到 18:09:17 才满 TU），驳回是对的；18:09:17 的线索仍被静默期吞掉。加上第 1 条，下一个能通过的聚合要等静默期结束（约 18:10:17），比实验室的 18:11:10 早，但白等一分钟。
+   - 只让聚合绕过静默期：绕过后开始的验证 204 照样通过，再驳回一次，又是 60 s 静默。
+   - 不用"聚合一律绕过静默期"：驳回时就已经在卡的成员（没有 control 可比、不可判定、或确认时 control 自己也在卡，即 §2.4 的 control 护栏），每来一次聚合（现在 30 s 一次）就重新验证一次，每次一行 Info，还会绕开 control 护栏的结论。`refutedStalls` 只放行驳回之后才出现的卡顿。
+
+   不变：冷却（`cue` 里在静默期之前判断，冷却中只做 check）、全局护栏（30 s 内两个成员各自聚合，在 `stalled` 里、`memberCue` 之前）、control 护栏（确认时 control 自己在卡不算通过），都没有改；`verify` 第一次选 control 时仍不查 control 是否在卡（与以前相同）。`cue` 在 `rxFb.mu` 内读 `rxstall.Pending`，锁顺序仍只有 `rxFb.mu → hub.mu`。
+3. **降级期间继续断开**（第八个提交）：
+   - hub 增加 `SetSwept(f)`：`Publish` 存好快照、放锁之后，快照不为空就调用 `f(w)`（在采样器的 goroutine 上，不持有 hub 的锁，f 里可以调 `Pending`、`CloseUnanswered`）。只有 act 模式的采样器 publish，shadow/off 结构上不会调用。
+   - 接收端 `rxStallSwept`（`init` 里注册）：快照里的每一对 (M, F) 按与 sink 相同的方式解析（抽成 `rxStallMember`，sink 也改用它）：F 是当前配置里的 rx fallback，M 是它的成员。然后 `closeDegraded(M)`：M 在 F 里是 degraded、组没有退役，才 `CloseUnanswered((M, F))`。判定和"扫描后收到过数据就不关"的核对与降级那一刻完全相同（同一个 closer）。M 回来（不再是 degraded）就不再断开。
+   - 日志：每组每分钟最多一行 Info：`[SmartLite] fb: closed 1 more unanswered connection(s) through m1 while degraded (t023.lab)`，一分钟内的其他次写 Debug（同样内容）。降级那一刻的那一行不变。
+   - 开销：只在快照不为空时调用；每对一次 `tunnel.Proxies()` 查找，是 rx fallback 的再加 `GetProxies(false)` 和两次加锁。
+
+测试：
+
+| 测试 | 内容 |
+|---|---|
+| rxstall `TestRXStallContinuousStallRefires` | 每 2 s 一个新请求、两个域名轮流、一直没有回答，70 s：在 7、37、67 s 聚合，间隔正好 30 s |
+| rxstall `TestRXStallRefireNeedsNewEvidence`（反例） | 报过之后 25 s 内（旧的两个还挂着、又多一个目标）不报；满一个窗口后窗口里只剩新的一个目标，也不报 |
+| `TestRXStallCueAfterPassingVerification`（r11） | m1 的 204 一直通过；t002 一个目标挂着时测试失败的线索验证 m1：驳回；2 s 后 t022 也满 TU，聚合：立刻验证（`unanswered on t002.lab, t022.lab`，control m2），确认挂起 → 卡顿单项再看 → 降级 |
+| `TestRXStallQuietHoldsWithoutStall`（反例） | 驳回后静默期内，只有一个目标挂着：线索不验证 |
+| `TestRXStallQuietHoldsWhenRefutedStalling`（反例） | m2（最后一个成员）两个目标挂着被验证：在卡算失败，但 "no later member to compare with"，驳回；仍在卡，静默期内线索不验证 |
+| `TestRXStallQuietHoldsAfterControlStalled`（反例，control 护栏） | 确认时 control m2 自己在卡被驳回；m1 仍在卡，静默期内线索不验证 |
+| rxstall `TestRXStallHubSwept` | 非空快照放锁后交给 swept（里面能读 Pending、能关）；空快照不交；没有 swept 不调用 |
+| statistic `TestStallSweptActOnly` | act 的采样器把 (node, fb) 交给 swept；shadow 一次都不交 |
+| `TestRXStallKeepsClosingWhileDegraded`（r3） | 验证时降级（断开 t011、t012）；之后空闲的 t023 发请求，满 TU 前不关、满 TU 那次扫描关掉；收数据中的 t021、m2 的 t031 不关；一行 Info；一分钟内再关 t024 写 Debug；一分钟后 t025 又是 Info |
+| `TestRXStallNoCloseAfterReturn`（反例） | 回归后 m1 上新挂住的 t023 不关 |
+| `TestRXStallNoCloseUnlessDegraded`（反例） | 回避了、确认挂起（suspect），两条挂着：扫描不关 |
+
+改动的旧测试：`TestRXStallConfirmStillUnanswered` 期望的降级日志里，验证细节多了 `unanswered on t011.lab, t012.lab`（验证时这两条已经挂着）。
+
+红 → 绿：
+- 第 1 条：`ContinuousStallRefires` 在旧代码上只聚合一次（`fires at [7]`）。
+- 第 2 条：`CueAfterPassingVerification` 在旧代码上失败于 "the aggregate inside the quiet started no verification"，就是 r11 的路径；`QuietHoldsWhenRefutedStalling` 在旧代码上没有 "no later member" 那一行（204 通过即驳回）。另外两个反例在旧代码上也通过，它们固定的是"不要放得太宽"。
+- 第 3 条：新 API 先编译失败；接收端不注册 swept（变异 3a）时 `KeepsClosingWhileDegraded` 失败。
+
+变异检查（逐一改动、跑测试、按 sha256 恢复）：
+
+| 变异 | 失败的测试 |
+|---|---|
+| 1a `fired` 永不过期（窗口清空前不再报，即旧行为） | ContinuousStallRefires |
+| 1b `fired` 半个窗口就过期 | ContinuousStallRefires、RefireNeedsNewEvidence |
+| 1c 不记 `fired` | TwoDomains、IPs、NestedMemberAggregates、ContinuousStallRefires、RefireNeedsNewEvidence |
+| 2a `verify` 不看卡顿 | CueAfterPassingVerification、QuietHoldsWhenRefutedStalling |
+| 2b 静默期照旧挡住在卡的成员 | CueAfterPassingVerification |
+| 2c 没有静默期 | QuietHoldsWithoutStall、QuietHoldsWhenRefutedStalling |
+| 2d 不看 `refutedStalls` | QuietHoldsWhenRefutedStalling |
+| 2e `verify` 驳回时不记 `refutedStalls` | QuietHoldsWhenRefutedStalling |
+| 2f 确认驳回时不记 `refutedStalls` | QuietHoldsAfterControlStalled |
+| 3a 接收端不注册 swept | KeepsClosingWhileDegraded |
+| 3b 不检查 degraded | NoCloseAfterReturn、NoCloseUnlessDegraded |
+| 3c 每次都写 Info | KeepsClosingWhileDegraded |
+| 3d 空快照也交给 swept | HubSwept |
+| 3e shadow 也 publish | statistic ShadowDeliversNothing、SweptActOnly |
+| 3f 持有 hub 的锁调用 swept | HubSwept（死锁，15 s 超时） |
+
+`2f` 起初没有测试抓到，加了 `QuietHoldsAfterControlStalled`；`1b` 起初只有 ContinuousStallRefires 抓到（RefireNeedsNewEvidence 的中间扫描没检查事件），补上检查后两个都抓到。
+
+复杂度：生产代码（不计注释和空行）第 1 条 +5 −5 净 0；第 2 条 +10 −4 净 6；第 3 条 +64 −12 净 52（其中 sink 改用 `rxStallMember`，自身变短）。合计净 58。
+
+未验证 / 疑点：
+- 都没有在实验室跑。对 r11 的预期（按代码推算，不是测量）：18:09:17 聚合 → 立即验证（在卡）→ 约 18:09:27 确认，卡顿单项 → 约 18:09:35 再看 → 降级，比实验室的 18:11:23 早约 1 分 50 秒。前提是 control（低倍率）那时通过，且 30 s 内没有别的成员在 CDN 里也聚合（全局护栏）。
+- 第 1 条之后，降级期间经 M 的连接若继续在 ≥2 个目标上新挂住，每 30 s 一次聚合，线索对已降级成员只做"重置回归计数"（原有规则），所以成员会多留在降级状态；这符合"仍坏"的含义，但会增加回归前的等待。也每 30 s 多一行接收端 Info。
+- 降级期间断开没有门槛（与降级那一刻相同）：第一次出现、没学成 known-slow 的长轮询主机，经降级成员，满 TU 就会被断开。降级成员原则上不接新连接，所以主要影响降级前打开的连接；若组里其余成员都不可用、新连接仍走 M，这些新连接卡住 TU 后也会被断开。没有测过这种情形。
+- swept 在采样器 goroutine 上同步执行 `Close()`，慢的 Close 会拖慢那次扫描；没测。
+- 一个成员在两个 rx fallback 里时，各组按自己的 (M, F) 判断、断开；只在单组上测了。
+- `refutedStalls` 和 `closedLogAt` 不随重载延续（`refutedAt` 本来也不延续）。
+
 ### 回放
 
 | trace | 范围 | rx8j | rx8k |
@@ -1284,6 +1370,11 @@ PMTU 黑洞和代理冻结的症状是：连接已经过了握手，发出新请
 路由器的文件还在增长，所以冻结了一份前缀，两版在同一份上比较（rx8j 版是临时拷贝 HEAD 的 detector.go 跑的）。
 
 第四个提交（降级时断开）：工作站 ws-20261211-1223 同样还在增长，冻结一份（去掉最后一行，46302 行，12-11 12:23 – 12-12 01:15，46301 次扫描），1df2e67d 与本提交的报告逐字相同：unanswered 326（known-slow 308）、late-answer 241、closed-unanswered 85、closed-after-short-reply 393、aggregate 0。回放只走 `Step`，不调 `Pending`，所以这只说明聚合没变。分键改变只会影响达到阈值的键；两份 trace 上非 known-slow 的 unanswered 很少（2 条、84 条），没有任何键达到阈值，所以计数不变。这只说明没有新增误报，不说明能抓到真故障。
+
+第六个提交（再聚合）：两份冻结的 trace 上改前（e81a3c8b）、改后报告逐字相同，aggregate 都是 0。
+- 工作站 `/tmp/rx8k-mut/ws-frozen.jsonl`（即上面那一份，sha256 d3fee360…，46301 次扫描）：unanswered 326（known-slow 308）、aggregate 0 → 0。
+- 路由器 router-20261211-1232 重新冻结一份（去掉最后一行，48660 行，12-11 12:32 – 12-12 02:24，48040 次扫描，`/tmp/rx8k-mut/router-frozen.jsonl`，sha256 6af35637…）：unanswered 620（known-slow 520）、late-answer 315、closed-unanswered 306、closed-after-short-reply 800、aggregate 0 → 0。
+再聚合只发生在已经报过一次的键上；两份 trace 上没有任何键报过，所以计数不可能上升。这同样只说明真实流量上没有新增误报。
 
 ### 复杂度
 

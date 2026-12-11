@@ -126,6 +126,9 @@ type rxMember struct {
 	verifying bool // suspect: a verification runs, new connections start after it
 	verifyID  uint64
 	refutedAt time.Time // the last verification did not confirm: no new one for a while
+	// that refutation saw the member stalling (rx_stall.go); if not, its quiet ends once
+	// the member stalls
+	refutedStalls bool
 
 	degradedAt  time.Time
 	recoveredAt time.Time

@@ -269,7 +269,7 @@ func TestRXStallConfirmStillUnanswered(t *testing.T) {
 	st = e.member(m1)
 	assert.Equal(t, rxDegraded, st.state)
 	assert.Equal(t, first.Add(rxStallRecheck), st.degradedAt, "8 s after the confirm")
-	logs.wait(t, "fb: m1 degraded (failed for 2 targets, verified: 1/1 failed [failed], control m2 80 ms; still failing 18s after the first evidence [120 ms, still unanswered on t011.lab, t012.lab], control m2 80 ms)")
+	logs.wait(t, "fb: m1 degraded (failed for 2 targets, verified: 1/1 failed [failed, unanswered on t011.lab, t012.lab], control m2 80 ms; still failing 18s after the first evidence [120 ms, still unanswered on t011.lab, t012.lab], control m2 80 ms)")
 }
 
 // Lab blip-a-8s (1df2e67d): at the confirm, 2 s after the path came back, requests of the

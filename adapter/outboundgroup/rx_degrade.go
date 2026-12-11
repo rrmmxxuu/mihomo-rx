@@ -419,7 +419,10 @@ func (s *rxFb) cue(m C.Proxy, why string, rescuer C.Proxy) {
 		}
 		return
 	}
-	if !ms.refutedAt.IsZero() && now.Sub(ms.refutedAt) < s.reverifyQuiet {
+	// the quiet holds against what the refutation weighed: a member stalling now that
+	// was not then is verified at once (stalling fails a verification, rx_stall.go)
+	if !ms.refutedAt.IsZero() && now.Sub(ms.refutedAt) < s.reverifyQuiet &&
+		(ms.refutedStalls || s.stalling(m.Name()) == nil) {
 		s.mu.Unlock()
 		if coolOver {
 			s.logCoolOver()
@@ -963,7 +966,10 @@ func (s *rxFb) verify(m C.Proxy, id, gen, cg uint64, why string, rescuer C.Proxy
 			bad++
 		}
 	}
-	confirmed := len(paths) > 0 && bad == len(paths) && s.ctx.Err() == nil
+	// a passing 204 does not clear a member whose traffic stalls right now (connections
+	// unanswered on two targets or more, rx_stall.go), as at the confirm
+	stalls := s.stalling(m.Name())
+	confirmed := len(paths) > 0 && (bad == len(paths) || stalls != nil) && s.ctx.Err() == nil
 
 	var control *rxControl
 	var controlRes rxMeasured
@@ -997,7 +1003,7 @@ func (s *rxFb) verify(m C.Proxy, id, gen, cg uint64, why string, rescuer C.Proxy
 	}
 	ms.verifying = false
 	if s.gen != gen || s.retired || s.ctx.Err() != nil || !decidable || !confirmed || control == nil {
-		ms.refutedAt, ms.epEnd = now, now
+		ms.refutedAt, ms.epEnd, ms.refutedStalls = now, now, stalls != nil
 		ms.badSince, ms.lastBad = time.Time{}, time.Time{}
 		if decidable && bad < len(paths) && s.gen == gen && ms.state == rxUnknown {
 			ms.state = rxGood
@@ -1045,6 +1051,9 @@ func (s *rxFb) verify(m C.Proxy, id, gen, cg uint64, why string, rescuer C.Proxy
 	parts := make([]string, len(results))
 	for i, r := range results {
 		parts[i] = r.String()
+	}
+	if stalls != nil {
+		parts = append(parts, "unanswered on "+strings.Join(stalls, ", "))
 	}
 	detail := fmt.Sprintf("verified: %d/%d failed [%s], control %s %s", bad, len(paths), strings.Join(parts, ", "), control.p.Name(), controlRes)
 	if ms.badSince.IsZero() || sampleAt.Before(ms.badSince) {
@@ -1338,7 +1347,7 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 				s.f.Name(), m.Name(), c.why, int(now.Sub(first).Seconds()), strings.Join(parts, ", "), unavoided)
 		}
 	default:
-		ms.refutedAt, ms.epEnd = now, now
+		ms.refutedAt, ms.epEnd, ms.refutedStalls = now, now, stalls != nil
 		ms.badSince, ms.lastBad = time.Time{}, time.Time{}
 		msg = func() {
 			log.Debugln("[SmartLite] %s: %s %s, confirm undecidable or no control passed (%s): not degraded",

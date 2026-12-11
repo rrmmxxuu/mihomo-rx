@@ -79,8 +79,55 @@ type Pair struct{ Member, Group string }
 type AggInfo struct {
 	Member  string
 	Group   string
-	Conns   int      // distinct connections in the window
-	Targets []string // distinct target keys, sorted
+	Conns   int       // distinct connections in the window
+	Targets []string  // distinct target keys, sorted
+	Events  []AggConn // the window's unanswered requests, oldest first
+}
+
+// AggConn is one unanswered request of an aggregate's window: its connection, its target
+// key (an address prefix when IP) and its leaf, the node it went through (the chain's
+// first element).
+type AggConn struct {
+	ID, Target, Leaf string
+	IP               bool
+}
+
+// Through is the aggregate of a's requests through node leaf alone, by the thresholds of
+// p: nil when they fall short (rx8k: a url-test member is judged by its current node).
+func (a *AggInfo) Through(leaf string, p Params) *AggInfo {
+	var cs []AggConn
+	for _, c := range a.Events {
+		if c.Leaf == leaf {
+			cs = append(cs, c)
+		}
+	}
+	return countAgg(Pair{a.Member, a.Group}, cs, p)
+}
+
+// countAgg is the aggregate of pair m's requests cs, by the thresholds of p: two domains
+// or three address prefixes; nil short of them.
+func countAgg(m Pair, cs []AggConn, p Params) *AggInfo {
+	doms, ips, conns := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	for _, c := range cs {
+		conns[c.ID] = true
+		if c.IP {
+			ips[c.Target] = true
+		} else {
+			doms[c.Target] = true
+		}
+	}
+	if len(doms) < p.AggDomains && len(ips) < p.AggIPs {
+		return nil
+	}
+	ts := make([]string, 0, len(doms)+len(ips))
+	for t := range doms {
+		ts = append(ts, t)
+	}
+	for t := range ips {
+		ts = append(ts, t)
+	}
+	sort.Strings(ts)
+	return &AggInfo{Member: m.Member, Group: m.Group, Conns: len(conns), Targets: ts, Events: cs}
 }
 
 type Event struct {
@@ -112,10 +159,8 @@ type connState struct {
 }
 
 type aggEv struct {
-	at     time.Time
-	conn   string
-	target string
-	ip     bool
+	at time.Time
+	c  AggConn
 }
 
 type slowEnt struct {
@@ -214,11 +259,12 @@ type Waiting struct {
 	Conns   []Conn   // by ID
 }
 
-// Conn is a connection unanswered right now: its target key and its download count at
-// the sweep (rx8k: a degrade closes it only if it has received nothing since).
+// Conn is a connection unanswered right now: its target key, its leaf (the chain's first
+// element: rx8k judges a url-test member by its current node's) and its download count
+// at the sweep (rx8k: a degrade closes it only if it has received nothing since).
 type Conn struct {
-	ID, Target string
-	Down       int64
+	ID, Target, Leaf string
+	Down             int64
 }
 
 // Pending lists per pair the connections unanswered right now, and their distinct target
@@ -246,7 +292,7 @@ func (d *Detector) Pending(now time.Time) map[Pair]*Waiting {
 			if i := sort.SearchStrings(pw.Targets, key); i == len(pw.Targets) || pw.Targets[i] != key {
 				pw.Targets = append(pw.Targets[:i], append([]string{key}, pw.Targets[i:]...)...)
 			}
-			pw.Conns = append(pw.Conns, Conn{ID: id, Target: key, Down: st.prevDown})
+			pw.Conns = append(pw.Conns, Conn{ID: id, Target: key, Leaf: st.chains[0], Down: st.prevDown})
 		}
 	}
 	for _, pw := range w {
@@ -344,7 +390,7 @@ func (d *Detector) update(evs []Event, now time.Time, s *Sample, st *connState) 
 		if !e.KnownSlow && e.TargetKey != "" {
 			_, ip := TargetKey(e.Host)
 			for _, m := range pairs(e.Chains) {
-				d.agg[m] = append(d.agg[m], aggEv{now, s.ID, e.TargetKey, ip})
+				d.agg[m] = append(d.agg[m], aggEv{now, AggConn{ID: s.ID, Target: e.TargetKey, Leaf: e.Chains[0], IP: ip}})
 			}
 		}
 	}
@@ -415,26 +461,13 @@ func (d *Detector) aggregate(evs []Event, now time.Time) []Event {
 		if at, ok := d.fired[m]; ok && now.Sub(at) < d.p.Window {
 			continue
 		}
-		doms, ips, conns := map[string]bool{}, map[string]bool{}, map[string]bool{}
-		for _, a := range evl {
-			conns[a.conn] = true
-			if a.ip {
-				ips[a.target] = true
-			} else {
-				doms[a.target] = true
-			}
+		cs := make([]AggConn, len(evl))
+		for i, a := range evl {
+			cs[i] = a.c
 		}
-		if len(doms) >= d.p.AggDomains || len(ips) >= d.p.AggIPs {
+		if a := countAgg(m, cs, d.p); a != nil {
 			d.fired[m] = now
-			var ts []string
-			for t := range doms {
-				ts = append(ts, t)
-			}
-			for t := range ips {
-				ts = append(ts, t)
-			}
-			sort.Strings(ts)
-			evs = append(evs, Event{Kind: Aggregate, At: now, Agg: &AggInfo{Member: m.Member, Group: m.Group, Conns: len(conns), Targets: ts}})
+			evs = append(evs, Event{Kind: Aggregate, At: now, Agg: a})
 		}
 	}
 	return evs

@@ -13,6 +13,14 @@ package outboundgroup
 // Guard: aggregates of two members of one group within the detector's window are a local
 // or ISP problem (everything stalls): the group's widespread cooldown, nobody blamed.
 //
+// A member that is a group (a url-test) is judged by its current node, the one its new
+// connections use at the decision (firstPath): requests still hanging through a node it
+// has left say nothing of it (lab one-node-bad: a fallback leaves a member only when the
+// member as a whole is bad). That holds for an aggregate and for stalling. A member that
+// is a node is judged by all of its connections, as before. An aggregate of a member
+// degraded already is no evidence (lab blip-a-20s: connections opened before the
+// degrade); its connections are closed (below), nothing else.
+//
 // Closing (design §2.5): a degrade of M, whatever its cause, closes the connections
 // through (M, F) unanswered at the detector's last sweep and still without an answer, so
 // that their applications retry now, on the next member; a degrade moves only new
@@ -21,6 +29,7 @@ package outboundgroup
 // keep-alive). Nothing else closes: not an avoidance, a verification, a transient.
 
 import (
+	"fmt"
 	"strings"
 	"time"
 
@@ -84,10 +93,22 @@ func rxStallSwept(w map[rxstall.Pair]*rxstall.Waiting) {
 // stalled acts on an aggregate of member m: per target, the relay's member proof (no TLS
 // sample) and member cue; or, another member's aggregate within the window, the guard.
 func (s *rxFb) stalled(m C.Proxy, a *rxstall.AggInfo) {
+	all := fmt.Sprintf("%s stalled on %d connections to %d targets (%s)", m.Name(), a.Conns, len(a.Targets), strings.Join(a.Targets, ", "))
+	if leaf := s.stallLeaf(m); leaf != "" {
+		if a = a.Through(leaf, rxstall.DefaultParams()); a == nil {
+			log.Debugln("[SmartLite] %s: %s, too few through its node %s now: not evidence", s.f.Name(), all, leaf)
+			return
+		}
+	}
 	now := s.now()
 	s.mu.Lock()
 	if s.retired {
 		s.mu.Unlock()
+		return
+	}
+	if ms := s.peekLocked(m); ms != nil && ms.state == rxDegraded {
+		s.mu.Unlock()
+		log.Debugln("[SmartLite] %s: %s while degraded: not evidence", s.f.Name(), all)
 		return
 	}
 	other, otherAt := "", time.Time{}
@@ -131,15 +152,28 @@ func (s *rxFb) stalled(m C.Proxy, a *rxstall.AggInfo) {
 		s.f.Name(), m.Name(), a.Conns, len(a.Targets), strings.Join(a.Targets, ", "), what)
 }
 
-// stalling lists the targets of member name's connections unanswered at the detector's
-// last sweep, when there are two or more: its traffic still stalls; nil otherwise.
-// Avoided targets count: an aggregate's own connections still hanging are the evidence
-// (unanswered earlier but answered late since - a blip - are not).
-func (s *rxFb) stalling(name string) []string {
-	if ts := rxstall.Pending(rxstall.Pair{Member: name, Group: s.f.Name()}); len(ts) >= 2 {
+// stalling lists the targets of member m's connections unanswered at the detector's
+// last sweep (a group's: through its current node), when there are two or more: its
+// traffic still stalls; nil otherwise. Avoided targets count: an aggregate's own
+// connections still hanging are the evidence (unanswered earlier but answered late since
+// - a blip - are not). Not under s.mu (stallLeaf).
+func (s *rxFb) stalling(m C.Proxy) []string {
+	if ts := rxstall.PendingVia(rxstall.Pair{Member: m.Name(), Group: s.f.Name()}, s.stallLeaf(m)); len(ts) >= 2 {
 		return ts
 	}
 	return nil
+}
+
+// stallLeaf is the node whose connections are stall evidence about member m, now: for a
+// group, the node its next connection would use (firstPath; it may select, so not under
+// s.mu); "" for a node (or a group without one), all of its connections.
+func (s *rxFb) stallLeaf(m C.Proxy) string {
+	if _, ok := m.Adapter().(ProxyGroup); ok {
+		if l := s.firstPath(m).leaf; l != nil {
+			return l.Name()
+		}
+	}
+	return ""
 }
 
 // closeUnanswered closes member m's connections unanswered right now (m just degraded;

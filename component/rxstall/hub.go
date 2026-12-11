@@ -60,13 +60,27 @@ func SetSwept(f func(map[Pair]*Waiting)) {
 }
 
 // Pending returns the published targets of pair p unanswered at the last sweep (a copy).
-func Pending(p Pair) []string {
+func Pending(p Pair) []string { return PendingVia(p, "") }
+
+// PendingVia is Pending of the connections through node leaf alone (their chain's first
+// element); "": through any.
+func PendingVia(p Pair, leaf string) []string {
 	hub.mu.RLock()
 	defer hub.mu.RUnlock()
-	if w := hub.pending[p]; w != nil {
+	w := hub.pending[p]
+	if w == nil {
+		return nil
+	}
+	if leaf == "" {
 		return append([]string(nil), w.Targets...)
 	}
-	return nil
+	var ts []string
+	for _, c := range w.Conns {
+		if i := sort.SearchStrings(ts, c.Target); c.Leaf == leaf && (i == len(ts) || ts[i] != c.Target) {
+			ts = append(ts[:i], append([]string{c.Target}, ts[i:]...)...)
+		}
+	}
+	return ts
 }
 
 // SetCloser sets what closes a connection by ID, if its download count is still down; it

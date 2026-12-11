@@ -64,7 +64,13 @@ func TestStallActDeliversAggregates(t *testing.T) {
 	got, lines := rxStallTwoDomains(t, rxStallAct)
 	require.Len(t, got, 1, "the aggregate only, not the unanswered events")
 	assert.Equal(t, rxstall.Aggregate, got[0].Kind)
-	assert.Equal(t, &rxstall.AggInfo{Member: "node", Group: "fb", Conns: 2, Targets: []string{"example.com", "example.net"}}, got[0].Agg)
+	a := *got[0].Agg
+	require.Len(t, a.Events, 2)
+	for _, c := range a.Events {
+		assert.Equal(t, "node", c.Leaf, "each request with its leaf, the chain's first")
+	}
+	a.Events = nil
+	assert.Equal(t, rxstall.AggInfo{Member: "node", Group: "fb", Conns: 2, Targets: []string{"example.com", "example.net"}}, a)
 	assert.Equal(t, []string{"example.com", "example.net"}, rxstall.Pending(rxstall.Pair{Member: "node", Group: "fb"}),
 		"what is unanswered is published")
 	for _, l := range lines.infos() {

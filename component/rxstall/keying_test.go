@@ -33,10 +33,11 @@ func TestRXStallNestedMemberAggregates(t *testing.T) {
 			got = append(got, *e.Agg)
 		}
 	}
+	reqs := []AggConn{{ID: "a", Target: "one.com", Leaf: "l1"}, {ID: "b", Target: "two.org", Leaf: "l2"}}
 	assert.Equal(t, []AggInfo{
-		{Member: "ut", Group: "fb", Conns: 2, Targets: []string{"one.com", "two.org"}},
-		{Member: "fb", Group: "rule-group", Conns: 2, Targets: []string{"one.com", "two.org"}},
-	}, got, "by group, then member")
+		{Member: "ut", Group: "fb", Conns: 2, Targets: []string{"one.com", "two.org"}, Events: reqs},
+		{Member: "fb", Group: "rule-group", Conns: 2, Targets: []string{"one.com", "two.org"}, Events: reqs},
+	}, got, "by group, then member; each request with its leaf")
 	// the same member under another rule's group: (ut, fb) goes on, it fired already
 	more := stall(f, map[string]string{"c": "z.three.net"}, []string{"l1", "ut", "fb", "other-rule-group"})
 	got = nil
@@ -45,7 +46,8 @@ func TestRXStallNestedMemberAggregates(t *testing.T) {
 			got = append(got, *e.Agg)
 		}
 	}
-	assert.Equal(t, []AggInfo{{Member: "l1", Group: "ut", Conns: 2, Targets: []string{"one.com", "three.net"}}}, got,
+	assert.Equal(t, []AggInfo{{Member: "l1", Group: "ut", Conns: 2, Targets: []string{"one.com", "three.net"},
+		Events: []AggConn{{ID: "a", Target: "one.com", Leaf: "l1"}, {ID: "c", Target: "three.net", Leaf: "l1"}}}}, got,
 		"only node l1 within ut reaches two targets now")
 }
 
@@ -168,16 +170,16 @@ func TestRXStallPendingConns(t *testing.T) {
 	}
 	w := f.d.Pending(f.at)
 	assert.Equal(t, []string{"one.com", "six.net", "two.org"}, w[Pair{"m1", "fb"}].Targets)
-	assert.Equal(t, []Conn{{ID: "a", Target: "one.com", Down: 5000}, {ID: "b", Target: "two.org", Down: 6000}, {ID: "g", Target: "six.net", Down: 5000}},
+	assert.Equal(t, []Conn{{ID: "a", Target: "one.com", Leaf: "m1", Down: 5000}, {ID: "b", Target: "two.org", Leaf: "m1", Down: 6000}, {ID: "g", Target: "six.net", Leaf: "m1", Down: 5000}},
 		w[Pair{"m1", "fb"}].Conns, "by ID; c idle and d receiving data are not listed")
-	assert.Equal(t, []Conn{{ID: "e", Target: "five.org", Down: 5000}}, w[Pair{"l1", "m2"}].Conns)
-	assert.Equal(t, []Conn{{ID: "e", Target: "five.org", Down: 5000}}, w[Pair{"m2", "fb"}].Conns)
+	assert.Equal(t, []Conn{{ID: "e", Target: "five.org", Leaf: "l1", Down: 5000}}, w[Pair{"l1", "m2"}].Conns)
+	assert.Equal(t, []Conn{{ID: "e", Target: "five.org", Leaf: "l1", Down: 5000}}, w[Pair{"m2", "fb"}].Conns, "the leaf: the chain's first")
 	// g answered late: off the list
 	samples := at(200)
 	samples[5].Down = 7000
 	f.step(samples...)
 	w = f.d.Pending(f.at)
-	assert.Equal(t, []Conn{{ID: "a", Target: "one.com", Down: 5000}, {ID: "b", Target: "two.org", Down: 6000}}, w[Pair{"m1", "fb"}].Conns)
+	assert.Equal(t, []Conn{{ID: "a", Target: "one.com", Leaf: "m1", Down: 5000}, {ID: "b", Target: "two.org", Leaf: "m1", Down: 6000}}, w[Pair{"m1", "fb"}].Conns)
 }
 
 // The hub's closer: CloseUnanswered closes the connections of the published snapshot of

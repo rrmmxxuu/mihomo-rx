@@ -382,6 +382,7 @@ func (s *rxFb) cue(m C.Proxy, why string, rescuer C.Proxy) {
 	if !s.degrade {
 		return
 	}
+	stalls := s.stalling(m) != nil // before the lock: it reads m's current node
 	now := s.now()
 	s.mu.Lock()
 	if s.retired || s.f.selected != "" {
@@ -422,7 +423,7 @@ func (s *rxFb) cue(m C.Proxy, why string, rescuer C.Proxy) {
 	// the quiet holds against what the refutation weighed: a member stalling now that
 	// was not then is verified at once (stalling fails a verification, rx_stall.go)
 	if !ms.refutedAt.IsZero() && now.Sub(ms.refutedAt) < s.reverifyQuiet &&
-		(ms.refutedStalls || s.stalling(m.Name()) == nil) {
+		(ms.refutedStalls || !stalls) {
 		s.mu.Unlock()
 		if coolOver {
 			s.logCoolOver()
@@ -968,7 +969,7 @@ func (s *rxFb) verify(m C.Proxy, id, gen, cg uint64, why string, rescuer C.Proxy
 	}
 	// a passing 204 does not clear a member whose traffic stalls right now (connections
 	// unanswered on two targets or more, rx_stall.go), as at the confirm
-	stalls := s.stalling(m.Name())
+	stalls := s.stalling(m)
 	confirmed := len(paths) > 0 && (bad == len(paths) || stalls != nil) && s.ctx.Err() == nil
 
 	var control *rxControl
@@ -1229,7 +1230,7 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 	probed := append([]string(nil), parts...)
 	// nor of traffic that still stalls (rx_stall.go): connections unanswered right now on
 	// two targets or more
-	stalls := s.stalling(m.Name())
+	stalls := s.stalling(m)
 	if stalls != nil {
 		parts = append(parts, "still unanswered on "+strings.Join(stalls, ", "))
 	}
@@ -1264,6 +1265,7 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 	if used != nil && !rxIsMember(used.p, proxies) {
 		used = nil
 	}
+	ctlStalls := used != nil && s.stalling(used.p) != nil
 	// a passing probe is no transient while the member's url-test has its current node
 	// failing its regular tests (§16)
 	nodeFailing := ""
@@ -1284,8 +1286,7 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 	held, heldBy := ms.heldCue, ms.heldBy
 	ms.heldCue, ms.heldBy = "", nil
 	if used != nil { // the control still a usable member now: not degraded, not suspect itself, not stalling
-		if cm := s.peekLocked(used.p); (cm != nil && (cm.state == rxDegraded || cm.verifying)) ||
-			s.stalling(used.p.Name()) != nil {
+		if cm := s.peekLocked(used.p); (cm != nil && (cm.state == rxDegraded || cm.verifying)) || ctlStalls {
 			used = nil
 		}
 	}

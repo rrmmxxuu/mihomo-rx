@@ -1,6 +1,7 @@
 package outboundgroup
 
 import (
+	"fmt"
 	"sort"
 	"sync"
 	"testing"
@@ -37,6 +38,16 @@ func rxStallInstall(t *testing.T, e *rxDegEnv, extra ...C.Proxy) {
 
 func rxStallAgg(member, group string, targets ...string) rxstall.Event {
 	return rxstall.Event{Kind: rxstall.Aggregate, Agg: &rxstall.AggInfo{Member: member, Group: group, Conns: len(targets), Targets: targets}}
+}
+
+// rxStallAggVia is rxStallAgg with its requests, one per target, through node leaf (a
+// url-test member is judged by its current node's: rx_stall_leaf_test.go).
+func rxStallAggVia(member, group, leaf string, targets ...string) rxstall.Event {
+	e := rxStallAgg(member, group, targets...)
+	for i, tg := range targets {
+		e.Agg.Events = append(e.Agg.Events, rxstall.AggConn{ID: fmt.Sprint(i), Target: tg, Leaf: leaf})
+	}
+	return e
 }
 
 // A flat member: the sink (registered at init) avoids it for every target and cues it
@@ -82,7 +93,8 @@ func TestRXStallResolvesMemberOfLiveRXFallback(t *testing.T) {
 	}
 	assert.Zero(t, rxAvoidEntries(e.s))
 	assert.False(t, e.member(m1).verifying)
-	rxstall.Deliver(rxStallAgg("m1", "fb", "a.example", "b.example"))
+	require.Equal(t, "l1", inner.rxFirstLeaf().Name())
+	rxstall.Deliver(rxStallAggVia("m1", "fb", "l1", "a.example", "b.example"))
 	e.waitVerify()
 	assert.True(t, rxAvoided(e.s, m1, "a.example"))
 	assert.True(t, rxAvoided(e.s, m1, "b.example"))

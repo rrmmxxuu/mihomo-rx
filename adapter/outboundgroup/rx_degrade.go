@@ -1197,13 +1197,11 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 			}
 		}
 	}
-	// nor of traffic that still stalls (rx_stall.go): stall events since the verification
-	// on two targets or more the member is not avoided for
-	s.mu.Lock()
-	stalls := s.stallsLocked(m.Name(), c.armedAt, s.now())
-	s.mu.Unlock()
+	// nor of traffic that still stalls (rx_stall.go): connections unanswered right now on
+	// two targets or more
+	stalls := s.stalling(m.Name())
 	if stalls != nil {
-		parts = append(parts, fmt.Sprintf("stalls on %s since the verification", strings.Join(stalls, ", ")))
+		parts = append(parts, "still unanswered on "+strings.Join(stalls, ", "))
 	}
 	stillBad := bad == len(paths) || shakeFailed || stalls != nil
 	// the control again; failing, the verification's other later controls in turn
@@ -1255,7 +1253,7 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 	ms.heldCue, ms.heldBy = "", nil
 	if used != nil { // the control still a usable member now: not degraded, not suspect itself, not stalling
 		if cm := s.peekLocked(used.p); (cm != nil && (cm.state == rxDegraded || cm.verifying)) ||
-			s.stallsLocked(used.p.Name(), c.armedAt, now) != nil {
+			s.stalling(used.p.Name()) != nil {
 			used = nil
 		}
 	}

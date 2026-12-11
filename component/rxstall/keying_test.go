@@ -57,26 +57,54 @@ func TestRXStallPairs(t *testing.T) {
 	assert.Equal(t, []Pair{{"n", "ut"}, {"ut", "fb"}, {"fb", "sel"}}, pairs([]string{"n", "ut", "fb", "sel"}))
 }
 
-// Window is a copy of the aggregate windows: the unanswered requests per pair.
-func TestRXStallWindow(t *testing.T) {
+// Pending: per pair, the targets of connections unanswered right now - reported
+// Unanswered and not answered or closed since, the host not known-slow; distinct, sorted.
+func TestRXStallPending(t *testing.T) {
 	f := newFeed(t)
-	assert.Nil(t, f.d.Window())
-	stall(f, map[string]string{"a": "x.one.com"}, []string{"node-a", "fb"})
-	w := f.d.Window()
-	require.Len(t, w, 1)
-	st := w[Pair{"node-a", "fb"}]
-	require.Len(t, st, 1)
-	assert.Equal(t, "one.com", st[0].Target)
-	assert.Equal(t, t0.Add(6*time.Second), st[0].At, "base, request, 4 s unanswered")
-	st[0].Target = "changed"
-	assert.Equal(t, "one.com", f.d.Window()[Pair{"node-a", "fb"}][0].Target, "a copy")
-	for i := 0; i < 40; i++ {
-		f.step()
+	assert.Nil(t, f.d.Pending(f.at))
+	ch := []string{"node-a", "ut", "fb"}
+	stall(f, map[string]string{"a": "x.two.org", "b": "y.one.com", "c": "z.one.com"}, ch)
+	assert.Equal(t, map[Pair][]string{{"node-a", "ut"}: {"one.com", "two.org"}, {"ut", "fb"}: {"one.com", "two.org"}}, f.d.Pending(f.at))
+	// b answered late, c closed: one.com is gone only when neither hangs on it
+	f.step(conn("a", 300, 5000, "x.two.org", ch...), conn("b", 300, 9000, "y.one.com", ch...), conn("c", 300, 5000, "z.one.com", ch...))
+	assert.Equal(t, []string{"one.com", "two.org"}, f.d.Pending(f.at)[Pair{"ut", "fb"}], "c still hangs on one.com")
+	f.step(conn("a", 300, 5000, "x.two.org", ch...), conn("b", 300, 9000, "y.one.com", ch...))
+	assert.Equal(t, []string{"two.org"}, f.d.Pending(f.at)[Pair{"ut", "fb"}])
+	// y.one.com answered late: known-slow from then on; a new request to it that hangs is not listed
+	f.step(conn("a", 300, 5000, "x.two.org", ch...), conn("b", 600, 9000, "y.one.com", ch...))
+	for i := 0; i < 5; i++ {
+		f.step(conn("a", 300, 5000, "x.two.org", ch...), conn("b", 600, 9000, "y.one.com", ch...))
 	}
-	assert.Nil(t, f.d.Window(), "expired with the window")
+	assert.Equal(t, []string{"two.org"}, f.d.Pending(f.at)[Pair{"ut", "fb"}], "known-slow")
+	f.step()
+	assert.Nil(t, f.d.Pending(f.at), "all closed")
 }
 
-// The hub: the sink gets what is delivered; Stalls reads the published window.
+// Only what is unanswered right now: requests answered in time are not listed, nor one
+// answered late - here with known-slow learning off (SlowHostTTL 0), so that it is the
+// answer, not the host's known-slow mark, that takes it off the list.
+func TestRXStallPendingIsCurrent(t *testing.T) {
+	p := DefaultParams()
+	p.SlowHostTTL = 0
+	f := &feed{t: t, d: New(p), at: t0}
+	ch := []string{"m", "fb"}
+	f.step(conn("a", 100, 5000, "a.one.com", ch...), conn("b", 100, 5000, "b.two.org", ch...))
+	f.step(conn("a", 300, 5000, "a.one.com", ch...), conn("b", 300, 5000, "b.two.org", ch...))
+	for i := 0; i < 2; i++ { // answered within TU: never unanswered
+		f.step(conn("a", 300, 6000, "a.one.com", ch...), conn("b", 300, 6000, "b.two.org", ch...))
+	}
+	assert.Nil(t, f.d.Pending(f.at), "answered in time")
+	f.step(conn("a", 500, 6000, "a.one.com", ch...), conn("b", 500, 6000, "b.two.org", ch...))
+	for i := 0; i < 5; i++ {
+		f.step(conn("a", 500, 6000, "a.one.com", ch...), conn("b", 500, 6000, "b.two.org", ch...))
+	}
+	require.Equal(t, []string{"one.com", "two.org"}, f.d.Pending(f.at)[Pair{"m", "fb"}])
+	f.step(conn("a", 500, 9000, "a.one.com", ch...), conn("b", 500, 6000, "b.two.org", ch...))
+	assert.False(t, f.d.isSlow("a.one.com", "443", f.at), "no known-slow mark")
+	assert.Equal(t, []string{"two.org"}, f.d.Pending(f.at)[Pair{"m", "fb"}], "a answered late")
+}
+
+// The hub: the sink gets what is delivered; Pending reads the published snapshot.
 func TestRXStallHub(t *testing.T) {
 	defer SetSink(nil)
 	defer Publish(nil)
@@ -88,10 +116,41 @@ func TestRXStallHub(t *testing.T) {
 	assert.Equal(t, "m", got[0].Agg.Member)
 
 	p := Pair{"m", "g"}
-	Publish(map[Pair][]Stall{p: {{At: t0, Target: "a.com"}, {At: t0.Add(time.Second), Target: "b.com"}}})
-	assert.Len(t, Stalls(p, t0), 2, "since is inclusive")
-	assert.Equal(t, []Stall{{At: t0.Add(time.Second), Target: "b.com"}}, Stalls(p, t0.Add(time.Millisecond)))
-	assert.Empty(t, Stalls(Pair{"other", "g"}, t0))
+	Publish(map[Pair][]string{p: {"a.com", "b.com"}})
+	pend := Pending(p)
+	assert.Equal(t, []string{"a.com", "b.com"}, pend)
+	pend[0] = "changed"
+	assert.Equal(t, []string{"a.com", "b.com"}, Pending(p), "a copy")
+	assert.Empty(t, Pending(Pair{"other", "g"}))
 	Publish(nil)
-	assert.Empty(t, Stalls(p, t0))
+	assert.Empty(t, Pending(p))
+}
+
+// The sampler takes the snapshot every sweep: 2000 connections, none unanswered (the
+// usual case: no allocation) and 20 unanswered.
+func BenchmarkPending2000(b *testing.B) {
+	for _, hanging := range []int{0, 20} {
+		b.Run(map[int]string{0: "none", 20: "20 unanswered"}[hanging], func(b *testing.B) {
+			d := New(DefaultParams())
+			conns := make([]Sample, 2000)
+			for i := range conns {
+				conns[i] = Sample{ID: string(rune('a'+i%26)) + "-" + time.Duration(i).String(), Up: 100, Down: 5000,
+					Chains: []string{"l", "m", "g"}, Host: time.Duration(i%50).String() + ".example.com", Port: "443", Network: "tcp"}
+			}
+			now := t0
+			d.Step(now, conns)
+			for i := 0; i < hanging; i++ {
+				conns[i].Up += 300
+			}
+			for i := 0; i < 6; i++ {
+				now = now.Add(time.Second)
+				d.Step(now, conns)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				d.Pending(now)
+			}
+		})
+	}
 }

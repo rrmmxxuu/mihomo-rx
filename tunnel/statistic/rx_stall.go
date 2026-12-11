@@ -3,7 +3,8 @@ package statistic
 // mihomo-rx (rx8h): stall detector. Once a second it reads the byte counters the trackers
 // already keep (no change to Read/Write) and feeds them to component/rxstall, the same code
 // the offline replay runs on recorded traces. rx8k: in act mode (the default) it also
-// delivers aggregates to rxstall's sink (adapter/outboundgroup) and publishes its windows.
+// delivers aggregates to rxstall's sink (adapter/outboundgroup) and publishes the
+// connections unanswered at each sweep.
 
 import (
 	"fmt"
@@ -81,7 +82,7 @@ type rxStallSampler struct {
 	det     *rxstall.Detector
 	log     rxStallLimiter
 	samples []rxstall.Sample
-	pub     bool // the last published windows were not empty
+	pub     bool // the last published snapshot was not empty
 }
 
 func (s *rxStallSampler) sweep(now time.Time) {
@@ -123,8 +124,8 @@ func (s *rxStallSampler) sweep(now time.Time) {
 	})
 	evs := s.det.Step(now, s.samples)
 	act := s.log.act
-	if act { // the windows first: what the sink starts may read them (idle: no call)
-		if w := s.det.Window(); w != nil || s.pub {
+	if act { // the snapshot first: what the sink starts may read it (idle: no call)
+		if w := s.det.Pending(now); w != nil || s.pub {
 			rxstall.Publish(w)
 			s.pub = w != nil
 		}
@@ -142,7 +143,7 @@ func (s *rxStallSampler) sweep(now time.Time) {
 // known-slow ones and observations go to Debug unlimited.
 type rxStallLimiter struct {
 	out        rxStallLog
-	act        bool // act mode: the sampler delivers aggregates and publishes its windows
+	act        bool // act mode: the sampler delivers aggregates and publishes what is unanswered
 	winStart   time.Time
 	n          int
 	suppressed int

@@ -65,8 +65,8 @@ func TestStallActDeliversAggregates(t *testing.T) {
 	require.Len(t, got, 1, "the aggregate only, not the unanswered events")
 	assert.Equal(t, rxstall.Aggregate, got[0].Kind)
 	assert.Equal(t, &rxstall.AggInfo{Member: "node", Group: "fb", Conns: 2, Targets: []string{"example.com", "example.net"}}, got[0].Agg)
-	st := rxstall.Stalls(rxstall.Pair{Member: "node", Group: "fb"}, time.Time{})
-	assert.Len(t, st, 2, "the window is published")
+	assert.Equal(t, []string{"example.com", "example.net"}, rxstall.Pending(rxstall.Pair{Member: "node", Group: "fb"}),
+		"what is unanswered is published")
 	for _, l := range lines.infos() {
 		assert.NotContains(t, l, "aggregate", "the receiver logs what it does; the raw aggregate is Debug in act")
 	}
@@ -79,7 +79,7 @@ func TestStallActDeliversAggregates(t *testing.T) {
 func TestStallShadowDeliversNothing(t *testing.T) {
 	got, lines := rxStallTwoDomains(t, rxStallShadow)
 	assert.Empty(t, got)
-	assert.Empty(t, rxstall.Stalls(rxstall.Pair{Member: "node", Group: "fb"}, time.Time{}), "nothing published")
+	assert.Empty(t, rxstall.Pending(rxstall.Pair{Member: "node", Group: "fb"}), "nothing published")
 	assert.Contains(t, lines.infos(), "[SmartLite] stall: aggregate node in fb: 2 connections to 2 targets unanswered (shadow)")
 }
 

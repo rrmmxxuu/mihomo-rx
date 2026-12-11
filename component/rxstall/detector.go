@@ -83,12 +83,6 @@ type AggInfo struct {
 	Targets []string // distinct target keys, sorted
 }
 
-// Stall is one unanswered request (not known-slow) in an aggregate window.
-type Stall struct {
-	At     time.Time
-	Target string
-}
-
 type Event struct {
 	Kind      EventKind
 	At        time.Time
@@ -214,19 +208,27 @@ func pairs(chains []string) []Pair {
 	return out
 }
 
-// Window copies the aggregate windows: per pair, its unanswered requests of the last
-// Window, oldest first; nil when there are none.
-func (d *Detector) Window() map[Pair][]Stall {
-	if len(d.agg) == 0 {
-		return nil
-	}
-	w := make(map[Pair][]Stall, len(d.agg))
-	for p, evl := range d.agg {
-		st := make([]Stall, len(evl))
-		for i, a := range evl {
-			st[i] = Stall{At: a.at, Target: a.target}
+// Pending lists per pair the distinct target keys, sorted, of the connections unanswered
+// right now: reported Unanswered, no answer since, still open, the host not known-slow
+// at now; nil when there are none.
+func (d *Detector) Pending(now time.Time) map[Pair][]string {
+	var w map[Pair][]string
+	for _, st := range d.conns {
+		if !st.pending || !st.emitted { // first: most connections, and cheap
+			continue
 		}
-		w[p] = st
+		key, _ := TargetKey(st.host)
+		if key == "" || d.isSlow(st.host, st.port, now) {
+			continue
+		}
+		if w == nil {
+			w = map[Pair][]string{}
+		}
+		for _, p := range pairs(st.chains) {
+			if i := sort.SearchStrings(w[p], key); i == len(w[p]) || w[p][i] != key {
+				w[p] = append(w[p][:i], append([]string{key}, w[p][i:]...)...)
+			}
+		}
 	}
 	return w
 }

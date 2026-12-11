@@ -1,6 +1,7 @@
 package outboundgroup
 
 import (
+	"sort"
 	"testing"
 	"time"
 
@@ -35,16 +36,6 @@ func rxStallInstall(t *testing.T, e *rxDegEnv, extra ...C.Proxy) {
 
 func rxStallAgg(member, group string, targets ...string) rxstall.Event {
 	return rxstall.Event{Kind: rxstall.Aggregate, Agg: &rxstall.AggInfo{Member: member, Group: group, Conns: len(targets), Targets: targets}}
-}
-
-// rxStallPublish publishes stalls of member in "fb" at the given offsets from at.
-func rxStallPublish(t *testing.T, member string, at time.Time, kv ...any) {
-	t.Cleanup(func() { rxstall.Publish(nil) })
-	var st []rxstall.Stall
-	for i := 0; i+1 < len(kv); i += 2 {
-		st = append(st, rxstall.Stall{At: at.Add(kv[i].(time.Duration)), Target: kv[i+1].(string)})
-	}
-	rxstall.Publish(map[rxstall.Pair][]rxstall.Stall{{Member: member, Group: "fb"}: st})
 }
 
 // A flat member: the sink (registered at init) avoids it for every target and cues it
@@ -138,83 +129,161 @@ func TestRXStallTwoMembersApart(t *testing.T) {
 	assert.True(t, rxAvoided(e.s, m2, "c.example"))
 }
 
-// rxStallConfirm: m1 found bad by an aggregate (a.example, b.example avoided), m2 the
-// control, the confirm pending; publish then sets the stalls seen since; at the confirm
-// m1's probe passes again and the control passes.
-func rxStallConfirm(t *testing.T, publish func(armed time.Time)) (*rxDegEnv, C.Proxy, *rxLogs) {
+// rxStallLab drives a real stall detector on e's clock as the sampler does: connections
+// through [member, fb], one sweep a second, the sampler's publish after each sweep, and
+// the aggregates of the members in deliver handed to the group as the sink does (only
+// those: a control's own aggregate would start the guard, which is tested apart).
+type rxStallLab struct {
+	e       *rxDegEnv
+	d       *rxstall.Detector
+	conns   map[string]*rxstall.Sample
+	members map[string]C.Proxy
+	deliver map[string]bool
+}
+
+func newRXStallLab(t *testing.T, e *rxDegEnv, deliver ...string) *rxStallLab {
+	t.Cleanup(func() { rxstall.Publish(nil) })
+	l := &rxStallLab{e: e, d: rxstall.New(rxstall.DefaultParams()), conns: map[string]*rxstall.Sample{},
+		members: map[string]C.Proxy{}, deliver: map[string]bool{}}
+	for _, p := range e.f.GetProxies(false) {
+		l.members[p.Name()] = p
+	}
+	for _, m := range deliver {
+		l.deliver[m] = true
+	}
+	return l
+}
+
+// open adds connections of member, one per host, past their handshake (seen at the next
+// sweep).
+func (l *rxStallLab) open(member string, hosts ...string) {
+	for _, h := range hosts {
+		l.conns[h] = &rxstall.Sample{ID: h, Up: 100, Down: 5000, Chains: []string{member, "fb"}, Host: h, Port: "443", Network: "tcp"}
+	}
+}
+
+func (l *rxStallLab) request(hosts ...string) {
+	for _, h := range hosts {
+		l.conns[h].Up += 300
+	}
+}
+
+func (l *rxStallLab) answer(hosts ...string) {
+	for _, h := range hosts {
+		l.conns[h].Down += 3000
+	}
+}
+
+// step is one sweep, 1 s later; it reports whether it delivered an aggregate.
+func (l *rxStallLab) step() bool {
+	l.e.clk.Add(time.Second)
+	now := l.e.clk.Now()
+	ids := make([]string, 0, len(l.conns))
+	for id := range l.conns {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	samples := make([]rxstall.Sample, 0, len(ids))
+	for _, id := range ids {
+		samples = append(samples, *l.conns[id])
+	}
+	evs := l.d.Step(now, samples)
+	rxstall.Publish(l.d.Pending(now)) // what the sampler publishes
+	delivered := false
+	for _, ev := range evs {
+		if ev.Kind == rxstall.Aggregate && ev.Agg.Group == "fb" && l.deliver[ev.Agg.Member] {
+			l.e.s.stalled(l.members[ev.Agg.Member], ev.Agg)
+			delivered = true
+		}
+	}
+	return delivered
+}
+
+func (l *rxStallLab) steps(n int) {
+	for i := 0; i < n; i++ {
+		l.step()
+	}
+}
+
+// rxStallLabConfirm: m1's connections to t011.lab and t012.lab go unanswered (an
+// aggregate: both avoided, a verification with m1 failing and m2 passing, the confirm
+// pending 10 s on); during scripts the sweeps until the confirm, where m1's probe and
+// the control pass.
+func rxStallLabConfirm(t *testing.T, during func(l *rxStallLab)) (*rxDegEnv, C.Proxy, *rxLogs) {
 	t.Helper()
 	m1, m2 := rxLeaf("m1", rxRefused, 100), rxLeaf("m2", rxRefused, 100)
 	e := newRXDeg(t, rxDegOpt, m1, m2).gate()
+	l := newRXStallLab(t, e, "m1")
 	e.pr.set("m1", 0, "m2", 80)
-	e.s.stalled(m1, rxStallAgg("m1", "fb", "a.example", "b.example").Agg)
+	l.open("m1", "t011.lab", "t012.lab", "t021.lab", "t022.lab")
+	l.open("m2", "t031.lab", "t032.lab")
+	l.step()
+	l.request("t011.lab", "t012.lab")
+	delivered := false
+	for i := 0; i < 10 && !delivered; i++ {
+		delivered = l.step()
+	}
+	require.True(t, delivered)
 	e.waitVerify()
-	c := e.member(m1).confirm
-	require.NotNil(t, c)
+	require.NotNil(t, e.member(m1).confirm)
 	logs := rxCaptureFresh(t)
-	e.clk.Add(3 * time.Second)
-	publish(c.armedAt)
+	during(l)
 	e.pr.reset()
 	e.pr.set("m1", 120, "m2", 80)
 	e.confirm()
 	return e, m1, logs
 }
 
-// §2.2: the probe passes, but m1's traffic still stalls on targets it is not avoided
-// for: degraded.
-func TestRXStallConfirmStillStalling(t *testing.T) {
-	e, m1, logs := rxStallConfirm(t, func(armed time.Time) {
-		rxStallPublish(t, "m1", armed, -time.Second, "x.example", time.Second, "a.example", 2*time.Second, "c.example", 3*time.Second, "d.example", 4*time.Second, "c.example")
-	})
+// §2.2 (pmtu-vision): the probe passes again, but m1's connections are still unanswered
+// at the confirm - the aggregate's own, avoided targets count: degraded.
+func TestRXStallConfirmStillUnanswered(t *testing.T) {
+	e, m1, logs := rxStallLabConfirm(t, func(l *rxStallLab) { l.steps(3) })
 	assert.Equal(t, rxDegraded, e.member(m1).state)
-	logs.wait(t, "fb: m1 degraded (failed for 2 targets, verified: 1/1 failed [failed], control m2 80 ms; still failing 10s after the first evidence [120 ms, stalls on c.example, d.example since the verification], control m2 80 ms)")
+	logs.wait(t, "fb: m1 degraded (failed for 2 targets, verified: 1/1 failed [failed], control m2 80 ms; still failing 10s after the first evidence [120 ms, still unanswered on t011.lab, t012.lab], control m2 80 ms)")
 }
 
-// Negatives: one target not avoided, stalls before the verification, avoided targets
-// only, another member's stalls: the probe decides as before (a transient).
-func TestRXStallConfirmNotStalling(t *testing.T) {
-	for name, kv := range map[string][]any{
-		"one new target":          {time.Second, "a.example", 2 * time.Second, "c.example", 3 * time.Second, "c.example"},
-		"before the verification": {-2 * time.Second, "c.example", -time.Second, "d.example"},
-		"avoided targets only":    {time.Second, "a.example", 2 * time.Second, "b.example"},
-	} {
-		kv := kv
-		t.Run(name, func(t *testing.T) {
-			e, m1, logs := rxStallConfirm(t, func(armed time.Time) { rxStallPublish(t, "m1", armed, kv...) })
-			assert.Equal(t, rxGood, e.member(m1).state)
-			logs.wait(t, "fb: m1 transient, not degraded")
-			assert.False(t, logs.has("stalls on"))
-		})
-	}
-	t.Run("another member", func(t *testing.T) {
-		e, m1, logs := rxStallConfirm(t, func(armed time.Time) {
-			rxStallPublish(t, "m2", armed, time.Second, "c.example", 2*time.Second, "d.example")
-		})
-		assert.Equal(t, rxGood, e.member(m1).state)
-		logs.wait(t, "fb: m1 transient, not degraded")
+// Lab blip-a-8s: requests sent during the blackhole, after the verification, go
+// unanswered (events after armedAt) and are answered late once the path is back, before
+// the confirm: nothing is unanswered at the confirm - not degraded. Nor with one target
+// still unanswered.
+func TestRXStallConfirmLateAnswered(t *testing.T) {
+	e, m1, logs := rxStallLabConfirm(t, func(l *rxStallLab) {
+		l.request("t021.lab", "t022.lab")
+		l.steps(5) // unanswered 4 s after the request
+		l.answer("t011.lab", "t012.lab", "t021.lab", "t022.lab")
+		l.step()
 	})
+	assert.NotEqual(t, rxDegraded, e.member(m1).state)
+	logs.wait(t, "fb: m1 transient, not degraded")
+	assert.False(t, logs.has("still unanswered"))
+
+	e, m1, _ = rxStallLabConfirm(t, func(l *rxStallLab) {
+		l.answer("t012.lab")
+		l.step()
+	})
+	assert.NotEqual(t, rxDegraded, e.member(m1).state, "one target still unanswered")
 }
 
-// §2.4: a control that passes its probe but whose own traffic stalls since the
-// verification is no passing control: not degraded. Negative: one target only.
-func TestRXStallControlStalling(t *testing.T) {
-	run := func(t *testing.T, kv ...any) (rxMember, *rxLogs) {
-		m1, m2 := rxLeaf("m1", rxRefused, 100), rxLeaf("m2", rxRefused, 100)
-		e := newRXDeg(t, rxDegOpt, m1, m2).gate()
-		e.pr.set("m1", 0, "m2", 80)
-		e.s.memberProof(m1, "a.example", "", m2)
-		e.cue(m1, nil)
-		c := e.member(m1).confirm
-		require.NotNil(t, c)
-		logs := rxCaptureFresh(t)
-		rxStallPublish(t, "m2", c.armedAt, kv...)
-		e.confirm()
+// §2.4: a control whose own connections are unanswered at the confirm is no passing
+// control: not degraded. Its connections unanswered after the verification but answered
+// late before the confirm: a control - degraded (m1's still hang).
+func TestRXStallControlUnanswered(t *testing.T) {
+	run := func(late bool) (rxMember, *rxLogs) {
+		e, m1, logs := rxStallLabConfirm(t, func(l *rxStallLab) {
+			l.request("t031.lab", "t032.lab")
+			l.steps(5)
+			if late {
+				l.answer("t031.lab", "t032.lab")
+			}
+			l.step()
+		})
 		return e.member(m1), logs
 	}
-	st, logs := run(t, time.Second, "c.example", 2*time.Second, "d.example")
+	st, logs := run(false)
 	assert.NotEqual(t, rxDegraded, st.state)
 	assert.False(t, st.refutedAt.IsZero())
-	logs.wait(t, "fb: m1 test cue, confirm undecidable or no control passed (failed): not degraded")
-	st, _ = run(t, time.Second, "c.example")
+	logs.wait(t, "fb: m1 failed for 2 targets, confirm undecidable or no control passed (120 ms, still unanswered on t011.lab, t012.lab): not degraded")
+	st, _ = run(true)
 	assert.Equal(t, rxDegraded, st.state)
 }
 

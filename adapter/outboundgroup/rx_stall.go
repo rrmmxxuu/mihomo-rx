@@ -6,14 +6,14 @@ package outboundgroup
 // evidence as the relay's proofs are: M is avoided for each of its targets (10 minutes)
 // and cued for each (two domains or three targets: a verification). Nothing else is new:
 // the verification, the confirm and the regression decide as before, except that the
-// confirm does not take a passing probe for a transient while M's traffic still stalls
-// on targets it is not avoided for (stallsLocked), nor a stalling member as its control.
+// confirm does not take a passing probe for a transient while M has connections
+// unanswered on two targets or more right then (stalling), nor such a member as its
+// control.
 //
 // Guard: aggregates of two members of one group within the detector's window are a local
 // or ISP problem (everything stalls): the group's widespread cooldown, nobody blamed.
 
 import (
-	"sort"
 	"strings"
 	"time"
 
@@ -98,21 +98,13 @@ func (s *rxFb) stalled(m C.Proxy, a *rxstall.AggInfo) {
 		s.f.Name(), m.Name(), a.Conns, len(a.Targets), strings.Join(a.Targets, ", "), what)
 }
 
-// stallsLocked lists the targets member name stalled on at or after since (the detector's
-// published window) that it is not avoided for, sorted, when there are two or more: its
-// traffic still stalls; nil otherwise.
-func (s *rxFb) stallsLocked(name string, since, now time.Time) []string {
-	var out []string
-	seen := map[string]bool{}
-	for _, st := range rxstall.Stalls(rxstall.Pair{Member: name, Group: s.f.Name()}, since) {
-		if !seen[st.Target] && !s.avoidedLocked(st.Target, name, now) {
-			out = append(out, st.Target)
-		}
-		seen[st.Target] = true
+// stalling lists the targets of member name's connections unanswered at the detector's
+// last sweep, when there are two or more: its traffic still stalls; nil otherwise.
+// Avoided targets count: an aggregate's own connections still hanging are the evidence
+// (unanswered earlier but answered late since - a blip - are not).
+func (s *rxFb) stalling(name string) []string {
+	if ts := rxstall.Pending(rxstall.Pair{Member: name, Group: s.f.Name()}); len(ts) >= 2 {
+		return ts
 	}
-	if len(out) < 2 {
-		return nil
-	}
-	sort.Strings(out)
-	return out
+	return nil
 }

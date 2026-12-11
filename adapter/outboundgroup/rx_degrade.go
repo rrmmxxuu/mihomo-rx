@@ -208,7 +208,7 @@ func (s *rxFb) observe(proxies []C.Proxy) {
 		if fresh {
 			m.lastSample = last.Time
 			if last.Delay != 0 && last.Delay <= threshold && !m.verifying && m.state != rxDegraded &&
-				last.Time.After(m.epEnd) {
+				last.Time.After(m.epEnd) && !last.Time.After(now) {
 				m.epEnd = last.Time // a passing test: earlier evidence belongs to an ended episode
 			}
 			switch {
@@ -514,7 +514,10 @@ func (s *rxFb) check(m C.Proxy, why string, rescuer C.Proxy) {
 	if s.checkDone != nil {
 		defer s.checkDone()
 	}
-	controls, _ := s.controls(m, rescuer, s.paths(m, 2))
+	// the later members, and those suspect only by a failed regular test that may be
+	// stale (a cold probe each, the check itself at most every checkEvery)
+	controls, _, stale := s.controls(m, rescuer, s.paths(m, 2))
+	controls = append(controls, stale...)
 	var passed *rxControl
 	var res rxMeasured
 	tried := 0
@@ -530,6 +533,11 @@ func (s *rxFb) check(m C.Proxy, why string, rescuer C.Proxy) {
 			passed, res = c, r
 			break
 		}
+	}
+	// the members as they are now: one the provider replaced meanwhile decides nothing
+	cur := s.f.GetProxies(false)
+	if passed != nil && (!rxIsMember(m, cur) || !rxIsMember(passed.p, cur)) {
+		passed = nil
 	}
 	now := s.now()
 	s.mu.Lock()
@@ -554,6 +562,9 @@ func (s *rxFb) check(m C.Proxy, why string, rescuer C.Proxy) {
 		return
 	}
 	s.coolUntil = time.Time{}
+	if pm := s.memberLocked(passed.p); pm != nil && pm.state == rxUnknown && !pm.verifying && pm.confirm == nil {
+		pm.state = rxGood // a passing probe: eligible, the control of the verification that follows
+	}
 	ms := s.memberLocked(m)
 	start := false
 	verify := ms.state != rxDegraded && !ms.verifying
@@ -748,7 +759,7 @@ func (s *rxFb) verify(m C.Proxy, id, gen, cg uint64, why string, rescuer C.Proxy
 	// both sides are fixed before any probe: m's paths, and the controls it may be
 	// compared with (later, eligible members on other nodes)
 	paths := s.paths(m, 2)
-	controls, peers := s.controls(m, rescuer, paths)
+	controls, peers, _ := s.controls(m, rescuer, paths)
 	results := make([]rxMeasured, len(paths))
 	var wg sync.WaitGroup
 	for i, p := range paths {
@@ -1116,7 +1127,7 @@ type rxControl struct {
 // suspect themselves (being verified, or failed by their last regular test), not
 // degraded. A member that failed with no control but such peers failed with the rest of
 // the group (a test round that failed everywhere cues every member at once): widespread.
-func (s *rxFb) controls(m, rescuer C.Proxy, mine []rxPath) ([]rxControl, int) {
+func (s *rxFb) controls(m, rescuer C.Proxy, mine []rxPath) ([]rxControl, int, []rxControl) {
 	proxies := s.f.GetProxies(false)
 	pos := -1
 	for i, p := range proxies {
@@ -1126,7 +1137,7 @@ func (s *rxFb) controls(m, rescuer C.Proxy, mine []rxPath) ([]rxControl, int) {
 		}
 	}
 	if pos < 0 {
-		return nil, 0
+		return nil, 0, nil
 	}
 	later := proxies[pos+1:]
 	order := make([]C.Proxy, 0, len(later))
@@ -1141,13 +1152,16 @@ func (s *rxFb) controls(m, rescuer C.Proxy, mine []rxPath) ([]rxControl, int) {
 	views := s.views(order)
 	now := s.now()
 	s.mu.Lock()
-	eligible, suspect := order[:0:0], order[:0:0]
+	eligible, suspect, staleOnly := order[:0:0], order[:0:0], order[:0:0]
 	for _, v := range views {
 		switch ms := s.peekLocked(v.p); {
 		case s.eligibleLocked(v, "", now):
 			eligible = append(eligible, v.p)
 		case s.degrade && (ms == nil || ms.state != rxDegraded):
 			suspect = append(suspect, v.p)
+			if ms == nil || (!ms.verifying && ms.confirm == nil) { // only its last regular test failed
+				staleOnly = append(staleOnly, v.p)
+			}
 		}
 	}
 	s.mu.Unlock()
@@ -1171,7 +1185,13 @@ func (s *rxFb) controls(m, rescuer C.Proxy, mine []rxPath) ([]rxControl, int) {
 			peers++
 		}
 	}
-	return out, peers
+	var stale []rxControl
+	for _, p := range staleOnly {
+		if path := s.firstPath(p); !shared(path) {
+			stale = append(stale, rxControl{p: p, path: path})
+		}
+	}
+	return out, peers, stale
 }
 
 // rxMeasuredAt is a control path's measurement and when it was taken.

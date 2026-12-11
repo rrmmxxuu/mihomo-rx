@@ -364,18 +364,17 @@ func TestRXWidespreadCooldown(t *testing.T) {
 			assert.NotEqual(t, rxDegraded, e.member(m).state)
 			assert.False(t, e.member(m).verifying)
 		}
-		// m2 and m3 still dead by their test: a check has nobody to measure, and does not
-		// use up the check interval
+		// m2 and m3 suspect only by their failed tests: a check probes them cold (§14),
+		// both still fail, the cooldown goes on; the next check comes checkEvery later
 		e.pr.reset()
 		e.clk.Add(rxCooldownCheckEvery)
 		e.s.cue(e.m1, "test cue", nil)
 		e.waitCheck()
-		assert.Empty(t, e.pr.callList())
-		e.s.cue(e.m1, "test cue", nil)
-		e.waitCheck()
-		// m3's next test passes: the next cue checks it, and m1 is degraded
-		e.m3.add(150)
+		assert.ElementsMatch(t, []string{"m2", "m3"}, e.pr.callList())
+		assert.True(t, e.s.cooling())
+		// m3 passes again: the next check finds it, and m1 is degraded
 		e.pr.set("m3", 150)
+		e.clk.Add(rxCooldownCheckEvery)
 		e.s.cue(e.m1, "failed for 2 targets", nil)
 		e.waitCheck()
 		e.waitVerify()

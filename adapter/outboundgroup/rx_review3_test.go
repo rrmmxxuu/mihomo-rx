@@ -380,3 +380,42 @@ func rxOrderFor(e *rxDegEnv, target string) []string {
 	}
 	return out
 }
+
+// §14 item 7: the later member's regular test failed (stale: it is up again); a cue in
+// the cooldown checks it with a cold probe, ends the cooldown, and it is the control of
+// the verification that follows.
+func TestRXCooldownCheckStaleLater(t *testing.T) {
+	a, b := rxLeaf("a", rxRefused, 0), rxLeaf("b", rxRefused, 0)
+	e := newRXDeg(t, rxDegOpt, a, b).gate()
+	logs := rxCaptureFresh(t)
+	e.cue(a, nil) // a fails, b suspect by its failed test: widespread
+	require.True(t, e.s.cooling())
+	e.pr.reset()
+	e.pr.set("b", 80)
+	e.clk.Add(rxCooldownCheckEvery)
+	checked := make(chan struct{}, 1)
+	e.s.checkDone = func() { checked <- struct{}{} }
+	e.s.cue(a, "continued failure", b)
+	select {
+	case <-checked:
+	case <-time.After(time.Second):
+		t.Fatal("cooldown did not run a check")
+	}
+	require.Contains(t, e.pr.callList(), "b")
+	require.False(t, e.s.cooling())
+	e.waitVerify()
+	st := e.member(a)
+	assert.NotNil(t, st.confirm, "verified against b: waits for its confirm")
+	logs.wait(t, "fb: b passed a check (80 ms on b) while a continued failure: not widespread, cooldown over, verifying a")
+	logs.wait(t, "control b 80 ms: degraded if still failing in")
+
+	// rate-limited: a second cue right away does not probe again
+	e2 := newRXDeg(t, rxDegOpt, rxLeaf("c", rxRefused, 0), rxLeaf("d", rxRefused, 0)).gate()
+	c, d := e2.f.GetProxies(false)[0], e2.f.GetProxies(false)[1]
+	e2.cue(c, nil)
+	require.True(t, e2.s.cooling())
+	e2.pr.reset()
+	e2.s.cue(c, "continued failure", d)
+	time.Sleep(50 * time.Millisecond)
+	assert.Empty(t, e2.pr.callList(), "the verification checked the later members just now")
+}

@@ -474,3 +474,80 @@ ok  	github.com/metacubex/mihomo/adapter/outboundgroup	141.985s
 ```
 
 仍未验证：真实节点、真实路由器、真实 TFO 内核路径（TFO 修正只用受控拨号测过）。
+
+## 11. 全局变慢：广泛冷却、证据分级（rx8-widespread：527622d4、e728180c，测试 66dec0ac）
+
+实验室场景 global-slowdown（results/20261210-194614-global-slowdown-rx8 与 -193710-…-rx7）：所有路径同时变慢并抖动 5 分钟，没有真正的故障。rx8 在这一场景里反复验证、反复回避，内层 低倍率 换选 25 次（rx7 为 5 次）。
+
+### 根因：内层换选
+
+日志：356 条 "retried via"；所有被证实的失败都是 "no reply in N ms"，N 在 1.4–4 s；甲骨文 的按目标回避累积到 32 个目标；低倍率-1 与 低倍率-3 交替出现 "failed for N targets: avoiding it for the group"。
+
+1. **按预算定罪。** 输家的证据门槛是它自己的预算（T0 = clamp(2×中位数, 1.0, 1.5 s)，同一计划里只差 1 s 的步进），赢家一给出回复，输家只要"在预算内没回复"就被定罪。全局变慢时预算内没回复的只是慢，不是坏：晚一点它也会回复。rx7 的内层 failover 门槛是 T = clamp(2×中位数, 1.5 s, failover-timeout 3 s)，抖动的节点中位数高，T 接近 3 s，误判少得多。
+2. **外层回避把目标推给 低倍率。** 甲骨文 每被定罪一次就对该目标回避 10 分钟，这些目标的新连接都从 低倍率 开始。
+3. **低倍率 的两个节点互相定罪。** 在 低倍率 里，a0（低倍率-1）预算到期后 a1（低倍率-3）先回复，低倍率-1 被 charge；下一次反过来。按目标 2 域名/3 目标升级成组级（suspect + 1000 的 realFail 罚分），url-test 换选。这是 rx8 的接力证据造成的，不是 rx7 url-test 自身的行为。
+
+另有一处日志缺陷（527622d4）：全部尝试失败、由 a0 应答时，日志行在定路之后读 a0，其候选已被释放，打印出 "%!s(PANIC=String method: … nil pointer dereference)"。现在在定路前取下 a0 的记录。测试：TestRXRelayFailedPlanLogLine（在修正前的代码上失败，输出与实验室日志相同）。
+
+### 修改
+
+1. **证据分两级（rx_relay.go）。**
+   - 线索（cue）：输家在预算内没回复（赢家公平地在其预算内回复，不同节点）。时间与以前相同，在预算到期时发出，只触发组的验证（`memberCue`：60 s 内 2 域名或 3 目标）。
+   - 证据（proof）：输家确实失败（出错），或一直沉默到计划截止 D（首次拨号 + 5 s）。只有证据才 charge 内层节点、对外层成员做按目标回避（`memberProof`）。在 D 之前回复的输家只是输了竞速，不归责；被取消的、连接被关闭的也一样。
+   - 为此见证尝试一直读到 D（以前到自身预算为止）。首个路线由客户端自己的 goroutine 读，被见证时把读截断、交给一个新 goroutine 继续读（`inline`/`handoff`），客户端不被拖住。
+   - 真实故障里，验证与降级的时间不变（线索时间不变）；按目标回避和内层 charge 推迟到 D（约晚 2 s）。直连（非 TLS）的定路只在输家确实出错时归责。
+2. **广泛冷却（rx_degrade.go，每个 fallback 组一个）。**
+   - 开始：一次验证判定成员坏、而后面没有成员通过（"widespread problem"），冷却 `rxWidespreadCooldown` = 120 s。开始时撤回该成员在证据窗口（60 s）内得到的按目标回避。
+   - 后面成员"本身可疑"也算：它们正在被验证、排队、或最近一次常规测速失败（不合格，不能当对照），而不是已降级。一轮常规测速全员失败时所有成员同时被 cue，互相都不能当对照，以前每个都判 "no later member to compare with"，不冷却，每分钟重复一次。最后一个成员（后面什么都没有）仍然不冷却。
+   - 冷却中：不因软证据（目标失败、recheck 失败、级联保护、测速失败）启动验证；不归责（接力的 charge 与回避都跳过，写 debug 日志）；新连接不因"正在验证"离开正常的首选。排队中的验证在出队时丢弃。逐连接接力照常。
+   - 提前结束：冷却中的线索改为一次检查（`check`），最多每 `rxCooldownCheckEvery` = 10 s 一次。冷测后面的对照成员，逐个测；有一个在 good-delay 内通过，说明不是全局问题：冷却结束，立即验证该成员（以通过者为首个对照）。都不通过则冷却从现在起再延长 120 s。没有可测的对照时不占用 10 s 间隔。
+   - 到期：120 s 内没有检查确认全局问题，冷却结束，日志 "widespread cooldown over"。
+3. **单次抖动（observe）。** 常规测速一次超过 2×good-delay 只是抖动，不触发验证；连续两次慢（或前一次失败）才触发。一次失败仍立即触发（保留真实故障的速度）。
+
+### 日志
+
+- 开始：`fb: widespread cooldown for 120s: no verification and no blame unless a later member passes a check (N avoidance(s) of X taken back)`
+- 判定：`… verified 2/2 failed but no later member passed: widespread problem, no penalty`；`… and the later members are suspect too (N being verified or failed their test): widespread problem, no penalty`
+- 提前结束：`fb: 低倍率 passed a check (150 ms on 低倍率-1) while 甲骨文 failed for 2 targets: not widespread, cooldown over, verifying 甲骨文`
+- 到期：`fb: widespread cooldown over: no check found the problem widespread for 120s`
+- debug：检查未通过并延长、冷却中不归责、排队验证被丢弃。
+- 接力：没有证据时行尾带 ", no penalty"；有证据时照旧 "avoiding it for that target"。
+
+### 测试（rx_widespread_test.go）
+
+- TestRXEvidenceRules：线索与证据的判定表（失败、沉默到 D、预算后回复、被取消、预算内回复、alert、赢家先开始、同节点、赢家比预算慢、成员要全部尝试都有证据）。
+- TestRXRelayLoserIsNotBlamed：真实连接；输家在 D 前回复不归责；沉默到 D 才归责；冷却中沉默到 D 也不归责；客户端都立即拿到赢家的回复（包括输家是客户端 goroutine 读的首个路线）。
+- TestRXObserveSlowTestTwice：一次慢不验证，两次慢验证，一次失败立即验证。
+- TestRXWidespreadCooldown：开始与撤回回避、最后成员不冷却、检查间隔与延长、对照在 2×good-delay 内但不在 good-delay 内仍算全局、对照通过即结束并降级、到期、冷却中不归责、排队验证丢弃、后面成员可疑也算全局、pin 时不检查。
+- TestRXWidespreadGlobalSlowdown（虚拟时钟，5 分钟，3 个成员各 2 节点，回复 30–320 ms 对预算 150 ms，探测与测速全部超过 2×good-delay 或失败，首轮测速全员失败，每分钟 recheck 失败）：0 失败、0 降级、只有一次冷却（被延长）、验证只在第一轮、检查间隔 ≥10 s、内层 0 换选、0 charge、外层 0 回避。
+- TestRXWidespreadThenOutage：变慢 60 s 后（两轮常规测速之间）甲骨文 断，后面成员恢复正常：甲骨文 在 60 s 那一步（≤5 s）降级，0 失败；双断（低倍率 也断）时 甲骨文 60 s、低倍率 65 s 降级。
+- 调整：TestRXVerificationWorkBounded 的"每轮每路径一次对照测量"子测试依次 cue 全部成员，设 `cooldown = 0`（冷却会把第一个之后的 cue 变成检查）。
+
+变异检查（在副本里撤回一处，跑上面的测试）：
+
+| 撤回 | 失败的测试 |
+|---|---|
+| 证据仍按预算（`rxProven` 换成 `rxCued`） | TestRXRelayLoserIsNotBlamed（输了竞速也被 charge） |
+| 不冷却（`rxWidespreadCooldown = 0`） | TestRXWidespreadCooldown 大部分子测试、GlobalSlowdown、ThenOutage |
+| 检查永不通过 | ThenOutage（两种都不降级，每 10 s 检查一次）、Cooldown 的提前结束子测试 |
+| 冷却中仍归责（去掉 settle 的 `cooling()`） | TestRXRelayLoserIsNotBlamed 的冷却子测试 |
+| 可疑的后面成员不算 | Cooldown 的"后面成员可疑"、GlobalSlowdown、ThenOutage（首轮不冷却） |
+| 一次慢就触发 | TestRXObserveSlowTestTwice |
+
+根因实验（未提交的测试，副本里运行）：同一变慢场景，关掉冷却（`cooldown = 0`），只看证据规则。5 分钟虚拟时间、两次运行：
+
+| 证据规则 | 内层换选 | 内层组级失败 | 内层按目标记录 | "avoiding it for" 行 |
+|---|---|---|---|---|
+| 按预算（修改前） | 15 / 15 | 15 / 15 | 24 / 23 | 27 / 25 |
+| 沉默到 D（修改后） | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+
+两种规则下验证都排了 12 次（关掉冷却时）；有冷却时只有首轮 3 次。
+
+12-10 回放（TestRXOutageReplay20261210，5 次）：0 失败；切换 20:48:10 甲骨文→低倍率、20:51:05（一次 20:51:10）低倍率→优化线路、20:57:00、21:00:00，与修改前相同（修改前 20:51:10，相差不超过一个 5 s 步进）。
+
+### 取舍与未验证
+
+- 冷却开始前已经给出的内层 charge 不撤回（外层只撤回自己的按目标回避），内层自己的级联保护仍然有效。
+- 冷却期间真的有成员坏了、而后面成员的常规测速仍失败（不合格）时，检查测不到对照，降级要等后面成员的测速恢复。这与修改前相同（以前没有合格对照同样不能降级），冷却没有加长这段时间。
+- 证据推迟到 D：真实故障中按目标回避晚约 2 s 生效；这段时间里新连接仍按计划接力，不失败。
+- 实验室复测（global-slowdown 与 outage 场景）尚未运行，由协调方负责。

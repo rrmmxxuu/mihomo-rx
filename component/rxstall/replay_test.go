@@ -104,7 +104,7 @@ func TestReplay(t *testing.T) {
 						lates = append(lates, e.Wait)
 					case Aggregate:
 						perHour[now.Format("2006-01-02 15h")]++
-						aggLines = append(aggLines, fmt.Sprintf("  %s  %s  conns=%d targets=%v", now.Format("01-02 15:04:05"), e.Agg.Member, e.Agg.Conns, e.Agg.Targets))
+						aggLines = append(aggLines, fmt.Sprintf("  %s  %s in %s  conns=%d targets=%v", now.Format("01-02 15:04:05"), e.Agg.Member, e.Agg.Group, e.Agg.Conns, e.Agg.Targets))
 					}
 				}
 			}

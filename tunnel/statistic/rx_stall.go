@@ -1,8 +1,9 @@
 package statistic
 
-// mihomo-rx (rx8h): shadow stall detector. Once a second it reads the byte counters the
-// trackers already keep (no change to Read/Write) and feeds them to component/rxstall, the
-// same code the offline replay runs on recorded traces. It only logs.
+// mihomo-rx (rx8h): stall detector. Once a second it reads the byte counters the trackers
+// already keep (no change to Read/Write) and feeds them to component/rxstall, the same code
+// the offline replay runs on recorded traces. rx8k: in act mode (the default) it also
+// delivers aggregates to rxstall's sink (adapter/outboundgroup) and publishes its windows.
 
 import (
 	"fmt"
@@ -17,23 +18,38 @@ import (
 	"github.com/metacubex/mihomo/log"
 )
 
-// rxStallOff is read once: SMARTLITE_STALL=off disables the detector.
-var rxStallOff = rxStallEnvOff()
+// SMARTLITE_STALL, read once: act (default; any other value), shadow (log only), off.
+const (
+	rxStallAct    = "act"
+	rxStallShadow = "shadow"
+	rxStallOff    = "off"
+)
 
-func rxStallEnvOff() bool { return strings.EqualFold(os.Getenv("SMARTLITE_STALL"), "off") }
+var rxStallMode = rxStallEnvMode()
+
+func rxStallEnvMode() string { return rxStallParseMode(os.Getenv("SMARTLITE_STALL")) }
+
+func rxStallParseMode(v string) string {
+	switch v = strings.ToLower(strings.TrimSpace(v)); v {
+	case rxStallShadow, rxStallOff:
+		return v
+	}
+	return rxStallAct
+}
 
 const (
 	rxStallInterval = time.Second
 	rxStallMaxLines = 30 // Info lines per minute; the rest are only counted
 )
 
-// rxStallStart runs the detector on m until stop is called. It returns a no-op when
-// disabled. Only DefaultManager starts one (manager.go).
-func rxStallStart(m *Manager, disabled bool, interval time.Duration, out rxStallLog) (stop func()) {
-	if disabled {
+// rxStallStart runs the detector on m until stop is called. It returns a no-op when off.
+// Only DefaultManager starts one (manager.go).
+func rxStallStart(m *Manager, mode string, interval time.Duration, out rxStallLog) (stop func()) {
+	out.Info("[SmartLite] stall detector: " + mode)
+	if mode == rxStallOff {
 		return func() {}
 	}
-	s := &rxStallSampler{m: m, det: rxstall.New(rxstall.DefaultParams()), log: rxStallLimiter{out: out}}
+	s := &rxStallSampler{m: m, det: rxstall.New(rxstall.DefaultParams()), log: rxStallLimiter{out: out, act: mode == rxStallAct}}
 	done := make(chan struct{})
 	var once sync.Once
 	go func() {
@@ -65,6 +81,7 @@ type rxStallSampler struct {
 	det     *rxstall.Detector
 	log     rxStallLimiter
 	samples []rxstall.Sample
+	pub     bool // the last published windows were not empty
 }
 
 func (s *rxStallSampler) sweep(now time.Time) {
@@ -104,8 +121,19 @@ func (s *rxStallSampler) sweep(now time.Time) {
 		})
 		return true
 	})
-	for _, e := range s.det.Step(now, s.samples) {
+	evs := s.det.Step(now, s.samples)
+	act := s.log.act
+	if act { // the windows first: what the sink starts may read them (idle: no call)
+		if w := s.det.Window(); w != nil || s.pub {
+			rxstall.Publish(w)
+			s.pub = w != nil
+		}
+	}
+	for _, e := range evs {
 		s.log.emit(now, e)
+		if act && e.Kind == rxstall.Aggregate {
+			rxstall.Deliver(e)
+		}
 	}
 	s.log.tick(now)
 }
@@ -114,14 +142,22 @@ func (s *rxStallSampler) sweep(now time.Time) {
 // known-slow ones and observations go to Debug unlimited.
 type rxStallLimiter struct {
 	out        rxStallLog
+	act        bool // act mode: the sampler delivers aggregates and publishes its windows
 	winStart   time.Time
 	n          int
 	suppressed int
 }
 
+// An aggregate is Info in shadow mode; in act mode Debug, the receiver logs what it does.
 func (l *rxStallLimiter) emit(now time.Time, e rxstall.Event) {
 	if e.Kind == rxstall.Aggregate {
-		l.out.Info(fmt.Sprintf("[SmartLite] stall: %s %d connections to %d targets unanswered (shadow)", e.Agg.Member, e.Agg.Conns, len(e.Agg.Targets)))
+		msg := fmt.Sprintf("[SmartLite] stall: aggregate %s in %s: %d connections to %d targets unanswered",
+			e.Agg.Member, e.Agg.Group, e.Agg.Conns, len(e.Agg.Targets))
+		if l.act {
+			l.out.Debug(msg + " (act)")
+		} else {
+			l.out.Info(msg + " (shadow)")
+		}
 		return
 	}
 	msg := fmt.Sprintf("[SmartLite] stall: %s %s:%s chain=%s wait=%s", e.Kind, e.Host, e.Port, strings.Join(e.Chains, "/"), e.Wait.Round(time.Second))

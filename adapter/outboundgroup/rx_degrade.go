@@ -293,20 +293,7 @@ func (s *rxFb) memberProof(m C.Proxy, target, addr string, rescuer C.Proxy) {
 	}
 	cool := s.coolingLocked(now)
 	if !cool {
-		s.markAvoidLocked(target, m.Name(), now)
-		if addr != "" && !rxIsPrefixKey(target) {
-			if s.avoidAddr[target] == nil {
-				s.avoidAddr[target] = map[string]string{}
-			}
-			s.avoidAddr[target][m.Name()] = addr
-		} else if a := s.avoidAddr[target]; a != nil {
-			// the avoidance is renewed by a proof without a TLS sample: the old sample
-			// would pass for one as new as the avoidance
-			delete(a, m.Name())
-			if len(a) == 0 {
-				delete(s.avoidAddr, target)
-			}
-		}
+		s.proveLocked(target, m.Name(), addr, now)
 	}
 	s.mu.Unlock()
 	if cool {
@@ -316,9 +303,29 @@ func (s *rxFb) memberProof(m C.Proxy, target, addr string, rescuer C.Proxy) {
 	log.Infoln("[SmartLite] %s: %s failed for %s, avoiding it for that target", s.f.Name(), m.Name(), target)
 }
 
+// proveLocked is a member proof's avoidance of target for member name, with addr as its
+// handshake sample (§17; "" for none).
+func (s *rxFb) proveLocked(target, name, addr string, now time.Time) {
+	s.markAvoidLocked(target, name, now)
+	if addr != "" && !rxIsPrefixKey(target) {
+		if s.avoidAddr[target] == nil {
+			s.avoidAddr[target] = map[string]string{}
+		}
+		s.avoidAddr[target][name] = addr
+	} else if a := s.avoidAddr[target]; a != nil {
+		// the avoidance is renewed by a proof without a TLS sample: the old sample
+		// would pass for one as new as the avoidance
+		delete(a, name)
+		if len(a) == 0 {
+			delete(s.avoidAddr, target)
+		}
+	}
+}
+
 // memberCue: the relay found member m's attempts for one connection to target without a
 // reply within their budgets (or failed) while a later member answered. Cues for several
 // services within a minute start a verification (in a widespread cooldown: a check).
+// rescuer is nil for the stall detector's cues (rx_stall.go).
 func (s *rxFb) memberCue(m C.Proxy, target string, rescuer C.Proxy) {
 	now := s.now()
 	s.mu.Lock()
@@ -347,7 +354,11 @@ func (s *rxFb) memberCue(m C.Proxy, target string, rescuer C.Proxy) {
 	}
 	degrade := s.degrade
 	s.mu.Unlock()
-	log.Debugln("[SmartLite] %s: %s gave no reply for %s in time, %s did", s.f.Name(), m.Name(), target, rescuer.Name())
+	if rescuer != nil {
+		log.Debugln("[SmartLite] %s: %s gave no reply for %s in time, %s did", s.f.Name(), m.Name(), target, rescuer.Name())
+	} else {
+		log.Debugln("[SmartLite] %s: %s stalled for %s", s.f.Name(), m.Name(), target)
+	}
 	if degrade && (domains >= rxEscalateTargets || domains+ips >= rxEscalateIPTargets) {
 		s.cue(m, fmt.Sprintf("failed for %d targets", domains+ips), rescuer)
 	}
@@ -668,6 +679,20 @@ func (s *rxFb) shakeAddrLocked(name string, now time.Time) string {
 		return ""
 	}
 	return addr
+}
+
+// renew restarts member name's avoidance whose handshake sample is addr (one target: a
+// host has one registrable domain), its sample kept: the target handshake through the
+// member failed again (layer 2 design §3). Not in a widespread cooldown: nobody is blamed.
+func (s *rxFb) renew(name, addr string) {
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for t, a := range s.avoidAddr {
+		if _, ok := s.avoid[t][name]; ok && a[name] == addr && !s.coolingLocked(now) {
+			s.avoid[t][name] = now
+		}
+	}
 }
 
 // avoidedSinceLocked counts the targets member name was proven bad for after since.
@@ -1140,7 +1165,15 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 			}
 		}
 	}
-	stillBad := bad == len(paths) || shakeFailed
+	// nor of traffic that still stalls (rx_stall.go): stall events since the verification
+	// on two targets or more the member is not avoided for
+	s.mu.Lock()
+	stalls := s.stallsLocked(m.Name(), c.armedAt, s.now())
+	s.mu.Unlock()
+	if stalls != nil {
+		parts = append(parts, fmt.Sprintf("stalls on %s since the verification", strings.Join(stalls, ", ")))
+	}
+	stillBad := bad == len(paths) || shakeFailed || stalls != nil
 	// the control again; failing, the verification's other later controls in turn
 	var ctl rxMeasured
 	var used *rxControl
@@ -1188,8 +1221,9 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 	ms.verifying = false
 	held, heldBy := ms.heldCue, ms.heldBy
 	ms.heldCue, ms.heldBy = "", nil
-	if used != nil { // the control still a usable member now: not degraded, not suspect itself
-		if cm := s.peekLocked(used.p); cm != nil && (cm.state == rxDegraded || cm.verifying) {
+	if used != nil { // the control still a usable member now: not degraded, not suspect itself, not stalling
+		if cm := s.peekLocked(used.p); (cm != nil && (cm.state == rxDegraded || cm.verifying)) ||
+			s.stallsLocked(used.p.Name(), c.armedAt, now) != nil {
 			used = nil
 		}
 	}
@@ -1579,6 +1613,7 @@ probes:
 				// only with the target handshake too, in the same probe slot
 				if err := s.handshake(s.ctx, path.leaf, addr, s.probeTimeout); err != nil && s.ctx.Err() == nil {
 					r.err = err
+					s.renew(p.Name(), addr)
 					log.Infoln("[SmartLite] %s: %s round on %s failed: the probe passed (%d ms), the handshake with %s did not (%v)",
 						s.f.Name(), p.Name(), path.leaf.Name(), d, addr, err)
 				}

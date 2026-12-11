@@ -25,7 +25,8 @@ func (f *feed) step(conns ...Sample) []Event {
 
 func conn(id string, up, down int64, host string, chains ...string) Sample {
 	if chains == nil {
-		chains = []string{"leaf", "member", "group"}
+		// flat: one pair (rx8k keys every adjacent pair of a chain; keying_test.go)
+		chains = []string{"member", "group"}
 	}
 	return Sample{ID: id, Up: up, Down: down, Chains: chains, Host: host, Port: "443", Network: "tcp"}
 }
@@ -166,7 +167,8 @@ func TestAggregateTwoDomains(t *testing.T) {
 	evs := stall(f, map[string]string{"a": "x.one.com", "b": "y.two.org"}, nil)
 	n, a := aggs(evs)
 	require.Equal(t, 1, n)
-	assert.Equal(t, "member/group", a.Member)
+	assert.Equal(t, "member", a.Member)
+	assert.Equal(t, "group", a.Group)
 	assert.Equal(t, []string{"one.com", "two.org"}, a.Targets)
 	assert.Equal(t, 2, a.Conns)
 	// not again until the window has cleared

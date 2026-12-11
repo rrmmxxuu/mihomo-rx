@@ -70,10 +70,23 @@ func Kinds() []EventKind {
 	return []EventKind{Unanswered, LateAnswer, ClosedUnanswered, ClosedAfterShortReply, Aggregate}
 }
 
+// Pair is an aggregate's key: a member and the group it is a member of, adjacent in a
+// chain ([leaf, inner group, ..., outer group]). Every adjacent pair of a connection's
+// chain is a key: a member of a flat group is the leaf, of a nested one the inner group,
+// and only the consumer knows which groups matter (rx8k: the rx fallbacks).
+type Pair struct{ Member, Group string }
+
 type AggInfo struct {
 	Member  string
+	Group   string
 	Conns   int      // distinct connections in the window
 	Targets []string // distinct target keys, sorted
+}
+
+// Stall is one unanswered request (not known-slow) in an aggregate window.
+type Stall struct {
+	At     time.Time
+	Target string
 }
 
 type Event struct {
@@ -123,8 +136,8 @@ type Detector struct {
 	conns map[string]*connState
 	slow  map[string]*list.Element // value *slowEnt, list ordered by expiry
 	order *list.List
-	agg   map[string][]aggEv
-	fired map[string]bool
+	agg   map[Pair][]aggEv
+	fired map[Pair]bool
 	marks [][2]string // host, port of this sweep's late answers
 }
 
@@ -144,8 +157,8 @@ func New(p Params) *Detector {
 		conns: map[string]*connState{},
 		slow:  map[string]*list.Element{},
 		order: list.New(),
-		agg:   map[string][]aggEv{},
-		fired: map[string]bool{},
+		agg:   map[Pair][]aggEv{},
+		fired: map[Pair]bool{},
 	}
 }
 
@@ -190,11 +203,32 @@ func (d *Detector) expireSlow(now time.Time) {
 	}
 }
 
-func memberKey(chains []string) string {
+func pairs(chains []string) []Pair {
 	if len(chains) < 2 {
-		return ""
+		return nil
 	}
-	return strings.Join(chains[1:], "/")
+	out := make([]Pair, 0, len(chains)-1)
+	for i := 0; i+1 < len(chains); i++ {
+		out = append(out, Pair{chains[i], chains[i+1]})
+	}
+	return out
+}
+
+// Window copies the aggregate windows: per pair, its unanswered requests of the last
+// Window, oldest first; nil when there are none.
+func (d *Detector) Window() map[Pair][]Stall {
+	if len(d.agg) == 0 {
+		return nil
+	}
+	w := make(map[Pair][]Stall, len(d.agg))
+	for p, evl := range d.agg {
+		st := make([]Stall, len(evl))
+		for i, a := range evl {
+			st[i] = Stall{At: a.at, Target: a.target}
+		}
+		w[p] = st
+	}
+	return w
 }
 
 // Step feeds one sweep: every live connection at time now. A connection missing from the
@@ -283,9 +317,9 @@ func (d *Detector) update(evs []Event, now time.Time, s *Sample, st *connState) 
 		e.Wait = now.Sub(st.pendingSince)
 		e.KnownSlow = d.isSlow(s.Host, s.Port, now)
 		evs = append(evs, e)
-		if !e.KnownSlow {
-			if m := memberKey(e.Chains); m != "" && e.TargetKey != "" {
-				_, ip := TargetKey(e.Host)
+		if !e.KnownSlow && e.TargetKey != "" {
+			_, ip := TargetKey(e.Host)
+			for _, m := range pairs(e.Chains) {
 				d.agg[m] = append(d.agg[m], aggEv{now, s.ID, e.TargetKey, ip})
 			}
 		}
@@ -331,11 +365,16 @@ func (d *Detector) expireAgg(now time.Time) {
 }
 
 func (d *Detector) aggregate(evs []Event, now time.Time) []Event {
-	members := make([]string, 0, len(d.agg))
+	members := make([]Pair, 0, len(d.agg))
 	for m := range d.agg {
 		members = append(members, m)
 	}
-	sort.Strings(members)
+	sort.Slice(members, func(i, j int) bool {
+		if members[i].Group != members[j].Group {
+			return members[i].Group < members[j].Group
+		}
+		return members[i].Member < members[j].Member
+	})
 	for _, m := range members {
 		evl := d.agg[m]
 		i := 0
@@ -371,7 +410,7 @@ func (d *Detector) aggregate(evs []Event, now time.Time) []Event {
 				ts = append(ts, t)
 			}
 			sort.Strings(ts)
-			evs = append(evs, Event{Kind: Aggregate, At: now, Agg: &AggInfo{Member: m, Conns: len(conns), Targets: ts}})
+			evs = append(evs, Event{Kind: Aggregate, At: now, Agg: &AggInfo{Member: m.Member, Group: m.Group, Conns: len(conns), Targets: ts}})
 		}
 	}
 	return evs

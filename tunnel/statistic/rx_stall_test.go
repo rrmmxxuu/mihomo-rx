@@ -92,17 +92,17 @@ func TestStallSweepProducesEvents(t *testing.T) {
 func TestStallDisabled(t *testing.T) {
 	m := stallManager()
 	var lines stallLines
-	stop := rxStallStart(m, true, time.Millisecond, lines.log())
+	stop := rxStallStart(m, rxStallOff, time.Millisecond, lines.log())
 	defer stop()
 	tr := newStallTracker("api.example.com", C.TCP)
 	m.Join(tr)
 	time.Sleep(30 * time.Millisecond)
-	assert.Empty(t, lines.infos())
-	assert.False(t, rxStallEnvOff())
+	assert.Equal(t, []string{"[SmartLite] stall detector: off"}, lines.infos(), "the mode only")
+	assert.Equal(t, rxStallAct, rxStallEnvMode(), "act by default")
 	t.Setenv("SMARTLITE_STALL", "off")
-	assert.True(t, rxStallEnvOff())
+	assert.Equal(t, rxStallOff, rxStallEnvMode())
 	t.Setenv("SMARTLITE_STALL", "on")
-	assert.False(t, rxStallEnvOff())
+	assert.Equal(t, rxStallAct, rxStallEnvMode())
 }
 
 func TestStallStartStop(t *testing.T) {
@@ -110,11 +110,11 @@ func TestStallStartStop(t *testing.T) {
 	tr := newStallTracker("api.example.com", C.TCP)
 	m.Join(tr)
 	var lines stallLines
-	stop := rxStallStart(m, false, time.Millisecond, lines.log())
+	stop := rxStallStart(m, rxStallShadow, time.Millisecond, lines.log())
 	time.Sleep(20 * time.Millisecond)
 	stop()
 	stop() // idempotent
-	assert.Empty(t, lines.infos())
+	assert.Equal(t, []string{"[SmartLite] stall detector: shadow"}, lines.infos(), "the mode only")
 }
 
 func TestStallLimiter(t *testing.T) {

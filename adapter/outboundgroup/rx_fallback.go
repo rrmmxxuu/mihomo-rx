@@ -210,6 +210,7 @@ type rxFb struct {
 	lastCheck   time.Time
 	inherited   map[string]rxMemberCarry        // member name -> state a reload carried over, not adopted yet
 	parked      map[string]map[string]time.Time // member name -> target -> carried per-target avoidance, merged when the member is first seen
+	stallAt     map[string]time.Time            // member name -> its last stall aggregate within the detector's window (rx_stall.go)
 }
 
 func newRXFb(f *Fallback, opt FallbackOption) *rxFb {
@@ -274,6 +275,7 @@ func newRXFb(f *Fallback, opt FallbackOption) *rxFb {
 		listening:   map[*URLTest]struct{}{},
 		waiting:     map[string]map[*rxAttempt]struct{}{},
 		controlSeen: map[rxRegKey]rxMeasuredAt{},
+		stallAt:     map[string]time.Time{},
 	}
 	// §12.6: exactly 204, whatever the group's expected-status (which keeps applying to
 	// its regular tests)

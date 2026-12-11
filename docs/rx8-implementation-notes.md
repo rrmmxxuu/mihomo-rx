@@ -1047,3 +1047,110 @@ PMTU 黑洞和代理冻结的症状是：连接已经过了握手，发出新请
 - 没有在路由器上跑；3 这个值来自一次观测，没有在更多 trace 上调。
 - 连续 3 个成功意味着最少约 3 × interval（2 分钟间隔下约 6 分钟）才能洗掉一段失败；recheck 和 fallback 探测的成功样本会让它更快。没有实测过这个时间。
 - 失败样本和 realFails 的时间比较用的是各自记录的时钟时间，没有处理时钟回拨。
+
+## 20. 第 2 层卡顿检测接上动作（rx8k）
+
+依据：`docs/rx8-layer2-action-design.md` §2.1–2.4、§3、§4、§6（用户 2026-12-11 已拍板）。§2.5（主动断开卡住的连接）不在本次范围。
+
+### 问题
+
+§18 的检测器只写日志。pmtu-vision 下只有它看得到故障（握手、204、url-test 测速都通过），但确认窗口里 204 一通过就走 transient 分支，证据被清空。另外 Codex 指出：聚合键是 `chains[1:]`，扁平 fallback 组的不同叶子成员会合到同一个键上（`[m1, fb]` 和 `[m2, fb]` 都是 `fb`），两个成员各卡一个域名就会被当成一个成员卡了两个域名。
+
+### 修改
+
+1. **聚合的键**（`component/rxstall/detector.go`）
+   - 键改成 `Pair{Member, Group}`：链上每一对相邻元素都是一个键。`[leaf, ut, fb, rule]` 产生 (leaf, ut)、(ut, fb)、(fb, rule) 三个键；扁平组 `[m1, fb]` 只有 (m1, fb)。
+   - 这样 F 的成员 M 一定是链上紧挨在 F 前面的元素：嵌套组 M = url-test（它的各个节点合在一起），扁平组 M = 叶子（不同叶子分开）。检测器不需要知道哪些组是 rx fallback，回放也不需要组信息；只有接收端知道哪些键有用，其余的键（例如 (leaf, ut)、(fb, rule)）由接收端忽略。
+   - 选这个做法的原因：最简单的正确做法。另一种是把"哪些名字是 rx fallback"交给检测器，要在 sink 注册里再传一个判断函数，回放也要配套，代码更多。
+   - 代价：一条 unanswered 事件进 len(chains)−1 个窗口（只有非 known-slow 的 unanswered 才进，事件很少）；嵌套链上一次卡顿可能产生多条聚合（debug 日志和回放里会看到）。
+   - `AggInfo` 增加 `Group`；`Member` 现在是成员名，不再是 `chains[1:]` 拼接。新增 `Detector.Window()`：各键窗口内 unanswered 事件（时间、目标键）的拷贝。
+2. **证据入口**（新文件 `component/rxstall/hub.go`）：`SetSink`、`Deliver`、`Publish`、`Stalls(pair, since)`。一把 RWMutex；`Deliver` 取出 sink、放锁之后才调用它，所以持有 hub 的锁时从不去拿 `rxFb.mu`，锁顺序只有 `rxFb.mu → hub.mu`（`stallsLocked` 在 `rxFb.mu` 内读 `Stalls`）。
+3. **采样器**（`tunnel/statistic/rx_stall.go`）：act 模式下每次扫描先 `Publish(det.Window())`（窗口为空且上次也为空时不调用），再记日志，再把 `Aggregate`（只有聚合）交给 `Deliver`。shadow 模式只记日志，不 publish、不 deliver。
+4. **接收端**（新文件 `adapter/outboundgroup/rx_stall.go`，`init` 里 `rxstall.SetSink`）
+   - 按聚合的 Group 在 `tunnel.Proxies()`（当前生效的配置）里找组：必须是 `*Fallback` 且 `rx.st != nil`；成员按名字在 `f.GetProxies(false)` 里找。找不到、不是 rx fallback、不是成员，都不处理。退役的组（`retired`）不处理。
+   - 对 (F, M) 的每个 target：做 `memberProof(M, target, "", nil)` 的锁内部分（抽出为 `proveLocked`，语义不变），并调用 `memberCue(M, target, nil)`（≥2 个域名或 ≥3 个目标时升级为验证，沿用原规则）。不直接调 `memberProof`，是因为它每个 target 写一行 Info，而这里要求每个聚合一行。
+   - 冷却期内不回避（与 `memberProof` 一致），线索照常（冷却期内线索变成 check，与中继一致）。
+   - `memberCue` 原来的 Debug 日志对 `rescuer` 直接调 `Name()`，nil 会 panic；改成 nil 时写 `M stalled for T`。`cue`、`verify`、`controls`、`check` 本来就处理 nil rescuer。
+5. **确认门**（`runConfirm`）：`stalls := stallsLocked(M, c.armedAt, now)`，`stillBad := 全部路径失败 || 握手失败 || stalls != nil`。`stallsLocked`：发布的窗口里 (M, F) 在 `armedAt` 及以后的 unanswered 事件，去掉 M 当前已被回避的目标，剩下的不同目标 ≥ 2 个才算（域名和 IP 前缀都算目标）。窗口里本来就只有非 known-slow 的 TCP 事件，内置策略的连接不采样。确认细节里加 `stalls on c.example, d.example since the verification`。
+6. **control 护栏**（设计 §2.4）：确认时 control 自己（以 control 的名字查 (control, F)）在 `armedAt` 以后也有 ≥2 个未回避目标的卡顿，就不算通过的 control（`used = nil`），走原来"没有 control 通过"的分支（`refutedAt`，不降级）。只加在 `runConfirm` 已有的"control 现在仍可用"检查里；`verify` 第一次选 control 时没有加（那时还没有 `armedAt`）。
+7. **全局护栏**（设计 §2.4）：`rxFb.stallAt`（成员名 → 最近一次聚合的时间，超过检测器窗口 30 s 就删）。一个成员的聚合到来时，窗口内已有**另一个**成员的聚合：
+   - 按 verify 里 widespread 结论的做法：未在冷却就 `coolStartLocked`（作废进行中的验证和确认），`coolUntil = now + cooldown`；
+   - 窗口内有聚合的每个成员，最近一分钟的回避都收回（`unavoidLocked(name, now−memberProofTTL)`）；
+   - 这次聚合不回避、不发线索；写一行 Info。
+   - 不设 `lastCheck`（没有做过 check），下一条线索可以立刻 check。已经降级的成员不会因此恢复。
+8. **续期**（设计 §3，`regressRound`）：回归轮的握手失败时，`renew(M, addr)` 把样本为 addr 的那一条回避的时间重置为现在，样本保留。按样本找目标（一个主机只属于一个注册域名），这样 `shakeAddrLocked` 的签名和 §17 的测试不用改。冷却期内不续（与 `memberProof` 一致）。日志不变。
+9. **开关**：`SMARTLITE_STALL`，启动时读一次，去空白、不分大小写：`off` 关闭（没有采样器）；`shadow` 只记日志（rx8j 的行为）；其他任何值（包括空、`on`、`act`、拼错）都是 `act`，默认。启动时记一行 `[SmartLite] stall detector: <mode>`（在 statistic 包 init 时写，log 的 observable 在那之前已经在消费）。
+
+### 日志
+
+- 接收端，每个聚合每个组一行 Info：`[SmartLite] fb: m1 stalled on 2 connections to 2 targets (a.example, b.example), avoiding them`；冷却期内结尾是 `not avoided: widespread problem`。
+- 全局护栏：`[SmartLite] fb: m2 stalled on 2 targets 20s after m1 did: widespread problem, no penalty (cooldown 120s, 2 avoidance(s) taken back)`。
+- 确认降级：`fb: m1 degraded (failed for 2 targets, verified: 1/1 failed [failed], control m2 80 ms; still failing 10s after the first evidence [120 ms, stalls on c.example, d.example since the verification], control m2 80 ms), ...`
+- 检测器自己的聚合行改为 `[SmartLite] stall: aggregate M in F: N connections to K targets unanswered (shadow|act)`：shadow 为 Info（同 rx8j），act 为 Debug（动作由接收端以 Info 记录，(leaf, ut) 一类无人处理的键不刷屏）。
+- `memberCue` 对 stall 线索写 Debug：`fb: m1 stalled for a.example`。
+- 实验室里可以 grep `stalled on`、`stalls on`。
+
+### 测试
+
+| 测试 | 内容 |
+|---|---|
+| rxstall `TestRXStallFlatGroupMembersDoNotShareAggregate` | Codex 的用例：[node-a, fallback] 卡一个域名、[node-b, fallback] 卡另一个，不聚合 |
+| rxstall `TestRXStallNestedMemberAggregates` | [l1, ut, fb, rule] 和 [l2, ut, fb, rule] 各卡一个域名：聚合 (ut, fb) 和 (fb, rule)，没有 (l1, ut)/(l2, ut)；之后经 l1 再卡一个域名：只有 (l1, ut) 新聚合 |
+| rxstall `TestRXStallPairs`、`TestRXStallWindow`、`TestRXStallHub` | 相邻对、窗口拷贝与过期、sink/publish/Stalls（since 含等于） |
+| statistic `TestStallMode` | 开关解析，默认 act |
+| statistic `TestStallActDeliversAggregates` | act：只 deliver 聚合（不 deliver unanswered），窗口已 publish，聚合行是 Debug |
+| statistic `TestStallShadowDeliversNothing` | shadow：不 deliver、不 publish，聚合行 Info |
+| statistic `TestStallModeLogged` | 三种模式各记一行 |
+| `TestRXStallActsOnFlatMember` | 经 init 注册的 sink：回避两个目标、验证并降级，一行 Info，没有逐目标的 "avoiding it for that target" |
+| `TestRXStallResolvesMemberOfLiveRXFallback` | 非聚合事件、url-test 里的节点 (l1, m1)、普通 fallback、不存在的成员、不存在的组都不处理；(m1, fb) 处理（嵌套成员） |
+| `TestRXStallTwoMembersWidespread` / `...Apart`（反例） | 20 s 内两个成员：冷却、收回、不验证；31 s：各自处理 |
+| `TestRXStallConfirmStillStalling` | 确认时 204 通过、仍在卡 2 个新目标：降级，日志带 `stalls on` |
+| `TestRXStallConfirmNotStalling`（反例） | 只有 1 个新目标、都在验证之前、都是已回避目标、别的成员的卡顿：仍是 transient |
+| `TestRXStallControlStalling` | control 自己在卡：不降级（`refutedAt`）；只卡 1 个目标：照常降级 |
+| `TestRXStallRenewOnFailedHandshake` | 回归握手失败：被握手的 b.example 续期、样本保留，a.example 不动；握手通过：不续期 |
+
+改动的旧测试：
+- `detector_test.go` 的 `conn()` 默认链从 `[leaf, member, group]` 改为扁平的 `[member, group]`。原因：按相邻对分键后，三元素链会同时聚合 (leaf, member) 和 (member, group)，计数类测试（TwoDomains、IPs、Rearms…）会数到 2。这些测试测的是阈值和窗口，不是分键；分键由 keying_test.go 单独测。`TestAggregateTwoDomains` 的断言从 `Member == "member/group"` 改为 `Member == "member"`、`Group == "group"`。
+- statistic `TestStallDisabled`、`TestStallStartStop`：开关参数从 bool 改为模式；启动时多一行模式日志。
+
+红 → 绿：
+- 扁平组测试先在旧代码上跑：1 个聚合（期望 0），失败原因就是 Codex 指出的合并。其余新 API 的测试先编译失败。
+- outboundgroup 分步实现：只有接收端时，TwoMembersWidespread（m2 被验证）、ConfirmStillStalling（没降级）、ControlStalling（降级了）、RenewOnFailedHandshake（时间没变）四个失败，接收端和反例通过；依次加上护栏、stillStalling、control 检查、续期，每一步正好修好对应的测试。
+
+变异检查（逐一改动、跑测试、按 sha256 恢复）：
+
+| 撤回 | 失败的测试 |
+|---|---|
+| 确认门去掉 `|| stalls != nil` | ConfirmStillStalling |
+| 全局护栏（`if false && other != ""`） | TwoMembersWidespread |
+| 分键退回 `chains[1:]` | rxstall：FlatGroup…、NestedMember…、Pairs、Window、TwoDomains；statistic：ActDelivers…、ShadowDelivers… |
+| 去掉续期 | RenewOnFailedHandshake |
+| 去掉 control 卡顿检查 | ControlStalling |
+| 恢复 `rescuer.Name()` 无条件调用 | ActsOnFlatMember（nil pointer panic） |
+
+`gofmt`、`go vet` 通过；`go test -race -count=1 ./component/rxstall ./tunnel/statistic ./adapter/outboundgroup` 全部通过。
+
+### 回放
+
+| trace | 范围 | rx8j | rx8k |
+|---|---|---|---|
+| 工作站 ws-since1849 | 18:49–22:26，13041 次扫描，unanswered 3（known-slow 1） | 0 | 0（报告逐字相同） |
+| 路由器 router-20261211-1232，冻结的前 37000 行 | 12:32–23:09，36380 次扫描，unanswered 511（known-slow 427） | 0 | 0（报告逐字相同） |
+
+路由器的文件还在增长，所以冻结了一份前缀，两版在同一份上比较（rx8j 版是临时拷贝 HEAD 的 detector.go 跑的）。分键改变只会影响达到阈值的键；两份 trace 上非 known-slow 的 unanswered 很少（2 条、84 条），没有任何键达到阈值，所以计数不变。这只说明没有新增误报，不说明能抓到真故障。
+
+### 复杂度
+
+生产代码净增约 220 行（不计注释和空行：新增 257，删除 37），设计预算约 215 行。其中约 15 行是把 `memberProof` 的锁内部分原样挪到 `proveLocked`。
+
+### 未做 / 未验证 / 疑点
+
+- **续期在这个流程里不起作用（重要）**。按设计只续被握手的那一个目标。但 §17 的握手要求至少 2 个仍有效的域名回避（`shakeAddrLocked`）：另一个域名的回避 10 min 到期后只剩 1 个，回归轮不再握手，204 通过，成员回来；回来时 `unavoidLocked(badSince)` 又把续过期的那条一起收回。临时测试（未提交）：`rxPMTUDegraded(rxTwoDomains)` 之后路径一直坏，每 5 s 一轮，有续期和没有续期都在证据后 10m50s 回来，回来时路径仍然是坏的。要真正有效，需要放宽回归轮的 ≥2 域名门槛（比如有续过期的样本时允许 1 个），或者续期全部带样本的域名回避。两者都超出已批准的设计，没有做，等决定。
+- stall 证据的回避没有 TLS 样本（设计规定 addr 为 ""），而 `proveLocked` 对没有样本的证明会删掉这个目标已有的样本（§17 的规则：新回避不能配旧样本）。所以一个目标先被中继证明（有样本）、后来又被 stall 聚合覆盖，它的样本就没了，握手可选的样本变少。
+- 全局护栏在第二个成员的聚合到来时才生效：第一个成员可能已经因为自己的聚合降级（确认窗口 10 s，护栏窗口 30 s），护栏不会撤销已经发生的降级，只作废还在等的验证和确认。
+- control 护栏只在确认时检查；`verify` 第一次选 control 时没有检查。
+- `stallAt` 不随重载延续（同 proofs、cue 计数）。
+- `tunnel.Proxies()` 没有加锁读包级变量（上游的读法相同）；与重载并发时形式上是数据竞争，测试里没有并发重载。
+- sink 在采样器的 goroutine 上同步执行（`GetProxies`、加锁、可能启动验证 goroutine），没有测过对每秒扫描的耗时影响。
+- 嵌套 fallback 套 fallback（[leaf, F2, F1]）时 (leaf, F2) 和 (F2, F1) 两个键都会聚合，两个组各自处理同一阵卡顿。只在 rxstall 层测了分键，没有端到端测两个 rx fallback。
+- 没有在实验室或真实环境跑过：pmtu-vision 从故障到降级的时间、回切 backoff、误报都未验证（设计 §5 的验收由协调方负责）。

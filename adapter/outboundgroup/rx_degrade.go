@@ -605,6 +605,17 @@ func (s *rxFb) unavoidLocked(name string, since time.Time) int {
 	return n
 }
 
+// avoidedSinceLocked counts the targets member name was proven bad for after since.
+func (s *rxFb) avoidedSinceLocked(name string, since time.Time) int {
+	n := 0
+	for _, members := range s.avoid {
+		if at, ok := members[name]; ok && at.After(since) {
+			n++
+		}
+	}
+	return n
+}
+
 // rxVerifyJob is a verification waiting in the group's queue.
 type rxVerifyJob struct {
 	m       C.Proxy
@@ -878,7 +889,7 @@ func (s *rxFb) verify(m C.Proxy, id, gen, cg uint64, why string, rescuer C.Proxy
 		}
 		ms.verifying = true
 		ms.confirm = &rxConfirm{id: id, gen: gen, coolGen: cg, why: why, paths: paths, control: *control,
-			controls: controls, at: at, detail: detail}
+			controls: controls, at: at, armedAt: sampleAt, detail: detail}
 		s.armConfirmLocked(now)
 		s.mu.Unlock()
 		log.Infoln("[SmartLite] %s: %s %s, %s: degraded if still failing in %ds",
@@ -926,6 +937,7 @@ type rxConfirm struct {
 	control  rxControl
 	controls []rxControl // the verification's later controls: the others are tried when control fails
 	at       time.Time
+	armedAt  time.Time // the verification's sample: member proofs after it came while the confirm waited
 	detail   string
 	running  bool
 }
@@ -1016,6 +1028,14 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 	if used != nil && !rxIsMember(used.p, proxies) {
 		used = nil
 	}
+	// a passing probe is no transient while the member's url-test has its current node
+	// failing its regular tests (§16)
+	nodeFailing := ""
+	if fp := s.firstPath(m); fp.inner != nil {
+		if h := rxHistoryFor(fp.leaf, fp.inner.testUrl); len(h) > 0 && h[len(h)-1].Delay == 0 {
+			nodeFailing = fp.leaf.Name()
+		}
+	}
 
 	now := s.now()
 	s.mu.Lock()
@@ -1044,6 +1064,20 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 			c.detail, int(sampleAt.Sub(first).Seconds()), strings.Join(parts, ", "), used.p.Name(), ctl)
 		s.degradeNowLocked(m, ms, c.why, detail, now)
 		return
+	case decidable && bad < len(c.paths) && (nodeFailing != "" || s.avoidedSinceLocked(m.Name(), c.armedAt) > 0):
+		// a path passes, but the member's own evidence says otherwise (§16): not
+		// degraded, and not cleared either - its proofs, avoidances and episode stay, and
+		// no quiet period, so its next evidence verifies it again
+		var against []string
+		if nodeFailing != "" {
+			against = append(against, fmt.Sprintf("its node %s failed its last test", nodeFailing))
+		}
+		if n := s.avoidedSinceLocked(m.Name(), c.armedAt); n > 0 {
+			against = append(against, fmt.Sprintf("%d target(s) proven bad since the verification", n))
+		}
+		s.mu.Unlock()
+		log.Infoln("[SmartLite] %s: %s passing again [%s] but %s: not degraded, not a transient (%s)",
+			s.f.Name(), m.Name(), strings.Join(parts, ", "), strings.Join(against, ", "), c.why)
 	case decidable && bad < len(c.paths):
 		// bad, but not for long: no re-verification quiet (a flapping member is cued
 		// again by its next evidence); its proofs and per-target avoidances belonged to

@@ -901,3 +901,43 @@ pmtu-blackhole 实验中，rx8e 有 727/3034 次失败，rx8/rx8d 是 0。差别
 - 实验室未跑。
 - 丢包时的误判：如果 ServerHello 后面那个段丢了，恢复时间（RTO 最小 200 ms 再加 RTT）可能超过 300 ms 的下限。这时一次健康的握手会被判成停顿。它会被重试；如果胜者公平，它还会被归责。目前只按预算推断，没有测过丢包率。
 - 一条 TLS 1.2 记录收到一半就停：会被正确判成停顿。但如果 ServerHello 后面那条记录的头到了、内容停了，仍然算赢，客户端照旧超时。第 1 层只看 ServerHello 后面是否紧跟着更多数据。
+
+## 16. 确认时，一次探测通过不一定算瞬时故障（rx8-widespread，选项 b）
+
+### 问题
+
+旧逻辑：确认时只要有一条路径的冷探测通过，就判为瞬时故障（transient），并且：
+- 收回本段的按目标回避；
+- 清空证据；
+- 结束本段；
+- 成员标为 Good。
+
+但 pmtu 黑洞这类故障下，小的探测（204）能通过，真实的 TLS flight 却过不去。单凭一次通过，就把真实流量得出的回避全部撤回了。
+
+### 修改（rx_degrade.go `runConfirm`）
+
+确认时，有路径通过（`decidable && bad < len(paths)`），同时满足下面任一条件，就不判为瞬时故障：
+- 成员是 url-test，它当前的节点（`firstPath`）最近一次常规测速失败了（`rxHistoryFor(节点, url-test 的 testUrl)` 的最后一个样本延迟为 0）。冷探测不写历史，所以这里看的是常规测速。
+- 从验证取样到现在，接力为这个成员新加了按目标回避（`avoidedSinceLocked(name, c.armedAt)`）。`armedAt` 是 `verify` 取样的时间，所以触发这次验证的那些证据不算在内。
+
+这时的处理：
+- 不降级，也不清除：证据、回避、本段的开始时间都保留；
+- 不进入安静期（不设 `refutedAt`），下一条证据会马上再验证；
+- 不标为 Good，不再 suspect，确认结束；
+- Info 日志：`m1 passing again [120 ms] but its node l1 failed its last test: not degraded, not a transient (test cue)`，或者 `... but N target(s) proven bad since the verification ...`。
+
+其他分支不变：仍然失败且对照通过就降级；无法判定或没有对照通过就是 refuted。
+
+### 测试（rx_confirm_b_test.go）
+
+- TestRXConfirmNotTransientNodeFailing：url-test 的两个节点最近一次常规测速都失败了，所以 url-test 停在 l1。确认时 l1 探测通过，结果不是瞬时故障，回避保留。
+- TestRXConfirmTransientNodePassing（反例）：当前节点 l1 的常规测速是通过的，失败的 l2 不是它的选择。结果仍判为瞬时故障，回避收回。
+- TestRXConfirmNotTransientProofsMeanwhile：验证 3 s 后，接力又证明它对 b.example 不行。确认时探测通过，结果不是瞬时故障，a.example 和 b.example 的回避都保留。
+- TestRXConfirmTransientOtherProofs（反例）：确认窗口里只有别的成员的证据。结果仍判为瞬时故障。
+- TestRXConfirmTransient 本身也是反例：唯一的证据早于验证。结果仍判为瞬时故障。
+- 变异检查：去掉新分支后，两个正例都失败，反例都通过。
+
+### 未验证 / 疑点
+
+- 在 pmtu 场景，url-test 的常规测速多半也是小响应，可能照常通过。这时第一个条件不起作用，只能靠确认窗口里的接力证据。确认窗口里成员是 suspect，新连接从后位开始，所以这段时间里的证据可能很少。
+- 没有加第二轮确认。保留下来的证据会在下一条证据到来时触发新的验证；验证本身照旧可能因为探测通过而被判为 refuted。按要求只改了确认门。

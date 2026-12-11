@@ -4,11 +4,12 @@ package outboundgroup
 //
 // Nothing degrades a member by itself: every cue only starts a verification.
 //
-// Cues: member proofs of the relay for 2 services (registrable domains) or 3 targets
-// counting IP prefixes within a minute; group-wide notices of an inner rx url-test
-// (cascade guard, a completed test round with every member failing, a recheck failing
-// twice); the group's own regular test of the member failing or taking more than
-// 2 x good-delay (which also covers upstream's dial-failure health checks).
+// Cues: member cues of the relay (rx_relay.go) for 2 services (registrable domains) or 3
+// targets counting IP prefixes within a minute; group-wide notices of an inner rx
+// url-test (cascade guard, a completed test round with every member failing, a recheck
+// failing twice); the group's own regular test of the member failing, or taking more
+// than 2 x good-delay twice in a row (one slow test is a spike) - which also covers
+// upstream's dial-failure health checks.
 //
 // Verification: one at a time per member; while it runs the member is "suspect" and
 // new connections start at the next member. Its nodes are fixed for the round (the
@@ -18,6 +19,18 @@ package outboundgroup
 // that just rescued a connection first, then the later ones one by one) degrades the
 // member. Anything else - a node passing, no control passing, the round outdated -
 // changes nothing, and the same member is not verified again for a minute.
+//
+// Widespread cooldown: a verification that found the member bad and none of the later
+// members it could be compared with passing (a widespread problem: everything is slow,
+// say) starts a cooldown of the group (rxWidespreadCooldown). Meanwhile cues start no
+// verification - so new connections stay on the normal pick - and the relay's proofs
+// blame nobody (no per-target avoidance, no charge of a url-test's node); the member's
+// avoidances of the last minute are taken back. A cue only checks, at most every
+// rxCooldownCheckEvery, whether a later member passes now: one measured within
+// good-delay (a healthy path, which a widespread slowdown does not have) ends the
+// cooldown and the member is verified at once, so a real outage that starts during a
+// slowdown is still caught; none passing extends the cooldown. Per-connection relay goes
+// on as always.
 //
 // Regression: every recover-interval each degraded member (front members first, at most
 // two probes of the group at a time) is measured on the node its next connection would
@@ -133,6 +146,7 @@ func (s *rxFb) observe(proxies []C.Proxy) {
 		return
 	}
 	s.lastObserve = now
+	coolOver := s.expireCoolLocked(now)
 	names := make(map[string]struct{}, len(proxies))
 	inner := make(map[*URLTest]struct{})
 	for _, p := range proxies {
@@ -158,6 +172,9 @@ func (s *rxFb) observe(proxies []C.Proxy) {
 	s.pruneAvoidLocked(now, names)
 	degrade := s.degrade
 	s.mu.Unlock()
+	if coolOver {
+		s.logCoolOver()
+	}
 	for _, u := range gone {
 		u.rxUnlisten(s)
 	}
@@ -177,6 +194,10 @@ func (s *rxFb) observe(proxies []C.Proxy) {
 			continue
 		}
 		last := hist[len(hist)-1]
+		var prev *C.DelayHistory
+		if len(hist) > 1 {
+			prev = &hist[len(hist)-2]
+		}
 		s.mu.Lock()
 		m := s.memberLocked(p)
 		fresh := last.Time.After(m.lastSample)
@@ -185,8 +206,9 @@ func (s *rxFb) observe(proxies []C.Proxy) {
 			switch {
 			case last.Delay == 0:
 				cues = append(cues, cue{p, "its test failed"})
-			case last.Delay > threshold:
-				cues = append(cues, cue{p, fmt.Sprintf("its test took %d ms", last.Delay)})
+			case last.Delay > threshold && prev != nil && (prev.Delay == 0 || prev.Delay > threshold):
+				cues = append(cues, cue{p, fmt.Sprintf("its test took %d ms, the one before %s", last.Delay, rxSampleText(*prev))})
+			case last.Delay > threshold: // one slow test is a spike: the next one tells
 			case m.state == rxUnknown && !m.verifying:
 				m.state = rxGood
 			}
@@ -196,6 +218,13 @@ func (s *rxFb) observe(proxies []C.Proxy) {
 	for _, c := range cues {
 		s.cue(c.p, c.why, nil)
 	}
+}
+
+func rxSampleText(h C.DelayHistory) string {
+	if h.Delay == 0 {
+		return "failed"
+	}
+	return fmt.Sprintf("%d ms", h.Delay)
 }
 
 func min64(a, b int64) int64 {
@@ -220,8 +249,9 @@ func rxPruneProofs(proofs []rxProof, now time.Time, ttl time.Duration) []rxProof
 }
 
 // memberProof: the relay proved member m bad for one connection to target (a later
-// member answered). m is avoided for that target for 10 minutes; proofs for several
-// services within a minute are a cue for verification.
+// member answered, m's attempts gave no reply up to the plan's deadline or failed
+// outright). m is avoided for that target for 10 minutes - not in a widespread cooldown,
+// when nobody is blamed. (The connection gave its member cue already: a proof is a cue.)
 func (s *rxFb) memberProof(m C.Proxy, target string, rescuer C.Proxy) {
 	now := s.now()
 	s.mu.Lock()
@@ -229,7 +259,28 @@ func (s *rxFb) memberProof(m C.Proxy, target string, rescuer C.Proxy) {
 		s.mu.Unlock()
 		return
 	}
-	s.markAvoidLocked(target, m.Name(), now)
+	cool := s.coolingLocked(now)
+	if !cool {
+		s.markAvoidLocked(target, m.Name(), now)
+	}
+	s.mu.Unlock()
+	if cool {
+		log.Debugln("[SmartLite] %s: %s failed for %s, not avoided: widespread problem", s.f.Name(), m.Name(), target)
+		return
+	}
+	log.Infoln("[SmartLite] %s: %s failed for %s, avoiding it for that target", s.f.Name(), m.Name(), target)
+}
+
+// memberCue: the relay found member m's attempts for one connection to target without a
+// reply within their budgets (or failed) while a later member answered. Cues for several
+// services within a minute start a verification (in a widespread cooldown: a check).
+func (s *rxFb) memberCue(m C.Proxy, target string, rescuer C.Proxy) {
+	now := s.now()
+	s.mu.Lock()
+	if s.retired {
+		s.mu.Unlock()
+		return
+	}
 	ms := s.memberLocked(m)
 	ms.proofs = rxPruneProofs(ms.proofs, now, s.memberProofTTL)
 	ms.proofs = append(ms.proofs, rxProof{target: target, at: now})
@@ -251,7 +302,7 @@ func (s *rxFb) memberProof(m C.Proxy, target string, rescuer C.Proxy) {
 	}
 	degrade := s.degrade
 	s.mu.Unlock()
-	log.Infoln("[SmartLite] %s: %s failed for %s, avoiding it for that target", s.f.Name(), m.Name(), target)
+	log.Debugln("[SmartLite] %s: %s gave no reply for %s in time, %s did", s.f.Name(), m.Name(), target, rescuer.Name())
 	if degrade && (domains >= rxEscalateTargets || domains+ips >= rxEscalateIPTargets) {
 		s.cue(m, fmt.Sprintf("failed for %d targets", domains+ips), rescuer)
 	}
@@ -268,7 +319,8 @@ func (s *rxFb) rxInnerCue(u *URLTest, cue string) {
 }
 
 // cue starts a verification of m unless one runs, one did not confirm a minute ago, m
-// is degraded (then the cue resets its regression count) or a pin is set.
+// is degraded (then the cue resets its regression count) or a pin is set. In a
+// widespread cooldown it starts a check instead (at most one per rxCooldownCheckEvery).
 func (s *rxFb) cue(m C.Proxy, why string, rescuer C.Proxy) {
 	if !s.degrade {
 		return
@@ -288,10 +340,45 @@ func (s *rxFb) cue(m C.Proxy, why string, rescuer C.Proxy) {
 		s.mu.Unlock()
 		return
 	}
-	if ms.verifying || (!ms.refutedAt.IsZero() && now.Sub(ms.refutedAt) < s.reverifyQuiet) {
+	if ms.verifying {
 		s.mu.Unlock()
 		return
 	}
+	coolOver := s.expireCoolLocked(now)
+	if s.coolingLocked(now) {
+		check := !s.checking && now.Sub(s.lastCheck) >= s.checkEvery
+		if check {
+			s.checking, s.lastCheck = true, now
+			s.wg.Add(1)
+		}
+		s.mu.Unlock()
+		if check {
+			log.Debugln("[SmartLite] %s: %s %s: widespread cooldown, checking the later members", s.f.Name(), m.Name(), why)
+			go s.check(m, why, rescuer)
+		}
+		return
+	}
+	if !ms.refutedAt.IsZero() && now.Sub(ms.refutedAt) < s.reverifyQuiet {
+		s.mu.Unlock()
+		if coolOver {
+			s.logCoolOver()
+		}
+		return
+	}
+	start := s.enqueueLocked(ms, m, why, rescuer)
+	s.mu.Unlock()
+	if coolOver {
+		s.logCoolOver()
+	}
+	log.Debugln("[SmartLite] %s: %s %s: verifying", s.f.Name(), m.Name(), why)
+	if start {
+		go s.verifyWorker()
+	}
+}
+
+// enqueueLocked queues a verification of m; it reports whether the caller must start a
+// worker for it.
+func (s *rxFb) enqueueLocked(ms *rxMember, m C.Proxy, why string, rescuer C.Proxy) bool {
 	ms.verifying = true // suspect from now on, also while it waits in the queue
 	ms.verifyID++
 	s.vqueue = append(s.vqueue, rxVerifyJob{m: m, id: ms.verifyID, gen: s.gen, why: why, rescuer: rescuer})
@@ -300,11 +387,121 @@ func (s *rxFb) cue(m C.Proxy, why string, rescuer C.Proxy) {
 		s.vrunning++
 		s.wg.Add(1)
 	}
+	return start
+}
+
+// --- widespread cooldown ------------------------------------------------------------
+
+func (s *rxFb) coolingLocked(now time.Time) bool {
+	return !s.coolUntil.IsZero() && now.Before(s.coolUntil)
+}
+
+// cooling reports whether the group is in a widespread cooldown: nobody is blamed.
+func (s *rxFb) cooling() bool {
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.coolingLocked(now)
+}
+
+// expireCoolLocked ends a cooldown whose time is up; it reports whether it did (the
+// caller logs it, outside the lock).
+func (s *rxFb) expireCoolLocked(now time.Time) bool {
+	if s.coolUntil.IsZero() || now.Before(s.coolUntil) {
+		return false
+	}
+	s.coolUntil = time.Time{}
+	return true
+}
+
+func (s *rxFb) logCoolOver() {
+	log.Infoln("[SmartLite] %s: widespread cooldown over: no check found the problem widespread for %ds",
+		s.f.Name(), int(s.cooldown.Seconds()))
+}
+
+// check is what a cue does in a widespread cooldown: instead of a verification (which
+// moves new connections off m while it runs) only the later members m would be compared
+// with are measured, cold, one at a time, until one passes within good-delay. One
+// passing - a healthy path, which a widespread slowdown does not have - ends the
+// cooldown, and m is verified at once (with the member that passed as first control).
+// None passing confirms the widespread problem: the cooldown is extended.
+func (s *rxFb) check(m C.Proxy, why string, rescuer C.Proxy) {
+	defer s.wg.Done()
+	if s.checkDone != nil {
+		defer s.checkDone()
+	}
+	controls, _ := s.controls(m, rescuer, s.paths(m, 2))
+	var passed *rxControl
+	var res rxMeasured
+	tried := 0
+	for i := range controls {
+		if s.ctx.Err() != nil {
+			break
+		}
+		c := &controls[i]
+		d, err := s.measureWithin(c.path.leaf, s.goodDelay)
+		tried++
+		r := rxMeasured{path: c.path, delay: d, err: err}
+		if r.within(s.goodDelay) && s.stillOn(c.p, c.path, true) {
+			passed, res = c, r
+			break
+		}
+	}
+	now := s.now()
+	s.mu.Lock()
+	s.checking = false
+	if s.retired || s.ctx.Err() != nil || s.f.selected != "" {
+		s.mu.Unlock()
+		return
+	}
+	if passed == nil {
+		extended := tried > 0 && s.coolingLocked(now)
+		if extended {
+			s.coolUntil = now.Add(s.cooldown)
+		}
+		if tried == 0 { // nobody to measure yet: the next cue may check at once
+			s.lastCheck = time.Time{}
+		}
+		s.mu.Unlock()
+		if extended {
+			log.Debugln("[SmartLite] %s: %s %s, no later member passed a check (%d tried): still widespread, cooldown extended",
+				s.f.Name(), m.Name(), why, tried)
+		}
+		return
+	}
+	s.coolUntil = time.Time{}
+	ms := s.memberLocked(m)
+	start := false
+	verify := ms.state != rxDegraded && !ms.verifying
+	if verify {
+		start = s.enqueueLocked(ms, m, why, passed.p)
+	}
 	s.mu.Unlock()
-	log.Debugln("[SmartLite] %s: %s %s: verifying", s.f.Name(), m.Name(), why)
+	tail := ""
+	if verify {
+		tail = ", verifying " + m.Name()
+	}
+	log.Infoln("[SmartLite] %s: %s passed a check (%s on %s) while %s %s: not widespread, cooldown over%s",
+		s.f.Name(), passed.p.Name(), res, passed.path.leaf.Name(), m.Name(), why, tail)
 	if start {
 		go s.verifyWorker()
 	}
+}
+
+// unavoidLocked takes back member name's per-target avoidance given since; it returns
+// how many.
+func (s *rxFb) unavoidLocked(name string, since time.Time) int {
+	n := 0
+	for t, members := range s.avoid {
+		if at, ok := members[name]; ok && !at.Before(since) {
+			delete(members, name)
+			n++
+		}
+		if len(members) == 0 {
+			delete(s.avoid, t)
+		}
+	}
+	return n
 }
 
 // rxVerifyJob is a verification waiting in the group's queue.
@@ -321,6 +518,7 @@ type rxVerifyJob struct {
 func (s *rxFb) verifyWorker() {
 	defer s.wg.Done()
 	for {
+		now := s.now()
 		s.mu.Lock()
 		if len(s.vqueue) == 0 || s.retired {
 			for _, j := range s.vqueue {
@@ -336,6 +534,17 @@ func (s *rxFb) verifyWorker() {
 		j := s.vqueue[0]
 		s.vqueue[0] = rxVerifyJob{}
 		s.vqueue = s.vqueue[1:]
+		if s.coolingLocked(now) { // queued before a widespread verdict: not verified now
+			if ms := s.peekLocked(j.m); ms != nil && ms.verifyID == j.id {
+				ms.verifying = false
+			}
+			s.mu.Unlock()
+			log.Debugln("[SmartLite] %s: %s %s: verification dropped, widespread cooldown", s.f.Name(), j.m.Name(), j.why)
+			if s.verifyDone != nil {
+				s.verifyDone()
+			}
+			continue
+		}
 		s.mu.Unlock()
 		s.verify(j.m, j.id, j.gen, j.why, j.rescuer)
 	}
@@ -408,13 +617,17 @@ func rxUnwrapLeaf(p C.Proxy) C.Proxy {
 
 // measure is one cold probe of a node, limited by the group's probe concurrency.
 func (s *rxFb) measure(leaf C.Proxy) (uint16, error) {
+	return s.measureWithin(leaf, s.probeTimeout)
+}
+
+func (s *rxFb) measureWithin(leaf C.Proxy, timeout time.Duration) (uint16, error) {
 	select {
 	case s.sem <- struct{}{}:
 	case <-s.ctx.Done():
 		return 0, s.ctx.Err()
 	}
 	defer func() { <-s.sem }()
-	return s.probe(s.ctx, leaf, s.probeTimeout)
+	return s.probe(s.ctx, leaf, timeout)
 }
 
 type rxMeasured struct {
@@ -444,7 +657,7 @@ func (s *rxFb) verify(m C.Proxy, id, gen uint64, why string, rescuer C.Proxy) {
 	// both sides are fixed before any probe: m's paths, and the controls it may be
 	// compared with (later, eligible members on other nodes)
 	paths := s.paths(m, 2)
-	controls := s.controls(m, rescuer, paths)
+	controls, peers := s.controls(m, rescuer, paths)
 	results := make([]rxMeasured, len(paths))
 	var wg sync.WaitGroup
 	for i, p := range paths {
@@ -494,15 +707,40 @@ func (s *rxFb) verify(m C.Proxy, id, gen uint64, why string, rescuer C.Proxy) {
 		if decidable && bad < len(paths) && s.gen == gen && ms.state == rxUnknown {
 			ms.state = rxGood
 		}
+		// m bad and every later member it could be compared with too, or suspect itself:
+		// a widespread problem, the group cools down (a member with nothing later to
+		// compare with says nothing about the others)
+		widespread := decidable && confirmed && control == nil && len(controls)+peers > 0 &&
+			s.gen == gen && !s.retired && s.ctx.Err() == nil
+		coolStarts, taken := false, 0
+		if widespread {
+			coolStarts = !s.coolingLocked(now)
+			s.coolUntil = now.Add(s.cooldown)
+			s.lastCheck = now // the verification checked the later members just now
+			taken = s.unavoidLocked(m.Name(), now.Add(-s.memberProofTTL))
+		}
 		s.mu.Unlock()
 		switch {
 		case !decidable:
 			log.Debugln("[SmartLite] %s: %s %s, verification undecidable", s.f.Name(), m.Name(), why)
+		case confirmed && control == nil && len(controls)+peers == 0:
+			log.Infoln("[SmartLite] %s: %s %s, verified %d/%d failed but no later member to compare with: no penalty",
+				s.f.Name(), m.Name(), why, bad, len(paths))
+		case confirmed && control == nil && len(controls) == 0:
+			log.Infoln("[SmartLite] %s: %s %s, verified %d/%d failed and the later members are suspect too (%d being verified or failed their test): widespread problem, no penalty",
+				s.f.Name(), m.Name(), why, bad, len(paths), peers)
 		case confirmed && control == nil:
 			log.Infoln("[SmartLite] %s: %s %s, verified %d/%d failed but no later member passed: widespread problem, no penalty",
 				s.f.Name(), m.Name(), why, bad, len(paths))
 		default:
 			log.Debugln("[SmartLite] %s: %s %s, not confirmed (%d/%d failed)", s.f.Name(), m.Name(), why, bad, len(paths))
+		}
+		switch {
+		case coolStarts:
+			log.Infoln("[SmartLite] %s: widespread cooldown for %ds: no verification and no blame unless a later member passes a check (%d avoidance(s) of %s taken back)",
+				s.f.Name(), int(s.cooldown.Seconds()), taken, m.Name())
+		case widespread:
+			log.Debugln("[SmartLite] %s: widespread cooldown extended (%d avoidance(s) of %s taken back)", s.f.Name(), taken, m.Name())
 		}
 		return
 	}
@@ -537,8 +775,12 @@ type rxControl struct {
 
 // controls lists, before any probe, the members a verification of m may use as control:
 // later in order (the rescuer first), eligible (§3: not degraded, not being verified,
-// Unknown only when alive), and on a node none of m's paths uses.
-func (s *rxFb) controls(m, rescuer C.Proxy, mine []rxPath) []rxControl {
+// Unknown only when alive), and on a node none of m's paths uses. It also counts the
+// suspect peers: the later members on other nodes that are no control only for being
+// suspect themselves (being verified, or failed by their last regular test), not
+// degraded. A member that failed with no control but such peers failed with the rest of
+// the group (a test round that failed everywhere cues every member at once): widespread.
+func (s *rxFb) controls(m, rescuer C.Proxy, mine []rxPath) ([]rxControl, int) {
 	proxies := s.f.GetProxies(false)
 	pos := -1
 	for i, p := range proxies {
@@ -548,7 +790,7 @@ func (s *rxFb) controls(m, rescuer C.Proxy, mine []rxPath) []rxControl {
 		}
 	}
 	if pos < 0 {
-		return nil
+		return nil, 0
 	}
 	later := proxies[pos+1:]
 	order := make([]C.Proxy, 0, len(later))
@@ -563,28 +805,37 @@ func (s *rxFb) controls(m, rescuer C.Proxy, mine []rxPath) []rxControl {
 	views := s.views(order)
 	now := s.now()
 	s.mu.Lock()
-	eligible := order[:0:0]
+	eligible, suspect := order[:0:0], order[:0:0]
 	for _, v := range views {
-		if s.eligibleLocked(v, "", now) {
+		switch ms := s.peekLocked(v.p); {
+		case s.eligibleLocked(v, "", now):
 			eligible = append(eligible, v.p)
+		case s.degrade && (ms == nil || ms.state != rxDegraded):
+			suspect = append(suspect, v.p)
 		}
 	}
 	s.mu.Unlock()
-	out := make([]rxControl, 0, len(eligible))
-	for _, p := range eligible {
-		path := s.firstPath(p)
-		shared := false
+	shared := func(path rxPath) bool {
 		for _, q := range mine {
 			if q.leaf == path.leaf || q.leaf.Name() == path.leaf.Name() {
-				shared = true // the same node is no control for itself
-				break
+				return true // the same node is no control for itself
 			}
 		}
-		if !shared {
+		return false
+	}
+	out := make([]rxControl, 0, len(eligible))
+	for _, p := range eligible {
+		if path := s.firstPath(p); !shared(path) {
 			out = append(out, rxControl{p: p, path: path})
 		}
 	}
-	return out
+	peers := 0
+	for _, p := range suspect {
+		if !shared(s.firstPath(p)) {
+			peers++
+		}
+	}
+	return out, peers
 }
 
 // rxMeasuredAt is a control path's measurement and when it was taken.

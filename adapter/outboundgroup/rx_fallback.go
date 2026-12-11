@@ -53,6 +53,11 @@ const (
 	rxVerifyParallel         = 2                // verifications of a group at a time; the rest queue
 	rxControlReuse           = 15 * time.Second // a control path's measurement serves the round
 	rxObserveEvery           = time.Second
+	// a verification that found the member bad and no later member passing (a
+	// widespread problem) starts a cooldown of the group: no verification and no blame
+	// for this long after the last check that saw it still widespread (rx_degrade.go)
+	rxWidespreadCooldown = 120 * time.Second
+	rxCooldownCheckEvery = 10 * time.Second // evidence in a cooldown checks the later members at most this often
 )
 
 type rxFallback struct {
@@ -141,12 +146,15 @@ type rxFb struct {
 	newTicker        func(d time.Duration) (<-chan time.Time, func())
 	noScheduler      bool   // tests drive regression rounds themselves
 	verifyDone       func() // tests: called after each verification
+	checkDone        func() // tests: called after each cooldown check
 	regressParallel  int
 	reverifyQuiet    time.Duration
 	memberProofTTL   time.Duration
 	observeInterval  time.Duration
 	backoffWindow    time.Duration
 	backoffResetTime time.Duration
+	cooldown         time.Duration // rxWidespreadCooldown
+	checkEvery       time.Duration // rxCooldownCheckEvery
 
 	ctx    context.Context // cancelled by RXRetire
 	cancel context.CancelFunc
@@ -166,6 +174,9 @@ type rxFb struct {
 	vqueue      []rxVerifyJob                      // verifications waiting for a worker
 	vrunning    int                                // verification workers (<= rxVerifyParallel)
 	controlSeen map[rxRegKey]rxMeasuredAt          // control paths measured this round
+	coolUntil   time.Time                          // widespread cooldown: evidence only checks the later members
+	checking    bool                               // a cooldown check runs
+	lastCheck   time.Time
 }
 
 func newRXFb(f *Fallback, opt FallbackOption) *rxFb {
@@ -217,6 +228,8 @@ func newRXFb(f *Fallback, opt FallbackOption) *rxFb {
 		observeInterval:  rxObserveEvery,
 		backoffWindow:    rxBackoffWindow,
 		backoffResetTime: rxBackoffReset,
+		cooldown:         rxWidespreadCooldown,
+		checkEvery:       rxCooldownCheckEvery,
 		members:          map[string]*rxMember{},
 		avoid:            map[string]map[string]time.Time{},
 		listening:        map[*URLTest]struct{}{},

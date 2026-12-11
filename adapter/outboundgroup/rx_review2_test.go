@@ -725,6 +725,9 @@ func TestRXVerificationWorkBounded(t *testing.T) {
 	}
 	t.Run("one control measurement per path and round", func(t *testing.T) {
 		e, members := setup(t)
+		// every member verified: no widespread cooldown, which would stop the cues after
+		// the first verification from verifying (TestRXWidespreadCooldown*)
+		e.s.cooldown = 0
 		for _, m := range members { // cues one after another: every member fails
 			e.cue(m, nil)
 		}

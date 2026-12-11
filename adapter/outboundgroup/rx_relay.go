@@ -32,15 +32,28 @@ package outboundgroup
 // SetDeadline and AppendToChains on the winner (no I/O; their order matters). Lock
 // order: c.mu before the groups' waiting registries (wmu, rxFb.mu), never after.
 //
-// Blame (§4.3, §12.5): an attempt is proven bad by the winner when it failed outright,
-// or when it had its own budget in full without a valid reply, the winner started no
-// earlier and answered within that budget of its own start. Same node: no proof. A
-// cancelled attempt or an unfinished replay proves nothing, so a loser still dialing or
-// reading whose budget is not over at the commit stays on as a witness until it is
-// (rxWitnesses); the proofs wait for the last witness.
-// Between two nodes of one url-test member the proof goes to that group (charge, as in
-// rx7); across members, every member whose attempts were all proven bad gets a member
-// proof (per-target avoidance, verification cue). All attempts failing blames nobody.
+// Evidence (§4.3, §12.5) comes in two strengths. Same node: never evidence. A cancelled
+// attempt or an unfinished replay proves nothing.
+//
+//   - A cue: the attempt failed outright, or it had its own budget (<= T0) in full
+//     without a valid reply while the winner, started no earlier, answered within that
+//     budget of its own start. A member whose attempts all gave cues gets a member cue
+//     (rx_degrade.go: memberCue), which may start a verification - the verification,
+//     not the cue, decides. Cues come as fast as rx8 first gave its proofs.
+//   - A proof: the attempt failed outright, or it gave no valid reply up to the plan's
+//     deadline D while the winner answered as above. Only a proof blames: between two
+//     nodes of one url-test member it goes to that group (charge, as in rx7); across
+//     members, every member whose attempts were all proven gets a member proof
+//     (per-target avoidance, and a cue). A loser that merely lost the race - it answers
+//     after the winner, still before D - is blamed by nobody: under jitter, budgets of
+//     at most 1.5 s are no measure of a path whose replies take 1.5-4 s (lab, global
+//     slowdown: the url-tests behind a fallback churned on such proofs).
+//
+// So a loser still dialing or reading at the commit stays on as a witness up to D
+// (rxWitnesses): the cues are handed out once every witness's budget is over (or it
+// ended), the proofs and the relay's log line once the last witness ended. A group in
+// its widespread cooldown takes no proofs at all (rx_degrade.go). All attempts failing
+// blames nobody.
 
 import (
 	"context"
@@ -108,7 +121,9 @@ type rxAttempt struct {
 	reply      []byte // the bytes it answered with, whole or in part
 	replyErr   error  // the error read together with (or right after) reply
 	registered bool
-	witEnd     time.Time // a witness: when its budget ends
+	witEnd     time.Time // a witness: when it ends at the latest (the plan's deadline)
+	inline     bool      // served by the caller's own goroutine (the route that connected first)
+	handoff    bool      // an inline witness: its read is cut short and goes on in a goroutine of its own
 }
 
 // rxWaiter: the attempt waits for its node's first answer.
@@ -143,19 +158,23 @@ type rxRec struct {
 	state     rxAtState
 	connected bool
 	err       error
+	silent    bool // no valid reply within its own budget (the cue rule)
 }
 
-// rxWitnesses holds the proofs of a race won while losers still had budget left. A
-// loser that was dialing or reading its first reply, whose budget was not over yet and
-// whose node the winner could prove bad, keeps running until that budget ends (§12.5:
-// only an attempt that used up its own budget counts): no answer by then, or an
-// outright failure, proves it; an answer, or a dial that completes, clears it. The
-// proofs are handed out when the last witness is done.
+// rxWitnesses holds the evidence of a race won while losers were still dialing or
+// reading their first reply. Such a loser, whose node the winner could prove bad, keeps
+// running up to the plan's deadline D: no answer by then, or an outright failure,
+// proves it; an answer, or a dial that completes, clears it (it only lost the race). Its
+// cue is due when its own budget ends (silent until then, as rx8 first had it); the cues
+// are handed out at earlyAt, when the last witness's budget is over, the proofs when the
+// last witness is done.
 type rxWitnesses struct {
 	recs     []rxRec
 	w        rxRec
 	commitAt time.Time
 	n        int
+	earlyAt  time.Time
+	early    bool // the cues were handed out
 }
 
 // rxLate holds the proofs of a direct commit until the winner's first byte.
@@ -603,7 +622,7 @@ func (c *rxRelayConn) run(a *rxAttempt) {
 	armed := c.phase == rxRlArmed && a.state == rxAtConnected
 	c.unlock(nil)
 	if armed {
-		c.service(a)
+		c.service(a, false)
 	}
 }
 
@@ -651,14 +670,15 @@ func (c *rxRelayConn) policyLocked(a *rxAttempt, now time.Time) func() {
 	}
 }
 
-// service replays the ClientHello on a and reads its first reply.
-func (c *rxRelayConn) service(a *rxAttempt) {
+// service replays the ClientHello on a and reads its first reply; inline when the
+// caller's own goroutine does it.
+func (c *rxRelayConn) service(a *rxAttempt, inline bool) {
 	c.mu.Lock()
 	if a.state != rxAtConnected || c.phase != rxRlArmed {
 		c.mu.Unlock()
 		return
 	}
-	a.state = rxAtReplaying
+	a.state, a.inline = rxAtReplaying, inline
 	hello, conn, dl := c.hello, a.conn, c.deadline
 	c.mu.Unlock()
 
@@ -676,11 +696,17 @@ func (c *rxRelayConn) service(a *rxAttempt) {
 		_ = conn.SetReadDeadline(dl)
 		a.state = rxAtReading
 		c.mu.Unlock()
-		reply, verdict, err = rxReadReply(conn)
+		reply, verdict, err = rxReadReply(conn, nil)
 	}
 
 	c.mu.Lock()
 	if a.state == rxAtWitness { // lost meanwhile: an answer clears it, none proves it
+		if a.handoff && verdict == rxReplyMore { // the client's goroutine goes back to it
+			a.handoff = false
+			c.mu.Unlock()
+			go c.witnessRead(a, reply)
+			return
+		}
 		c.mu.Unlock()
 		c.witnessDone(a, verdict == rxReplyMore, err)
 		return
@@ -708,15 +734,30 @@ func (c *rxRelayConn) service(a *rxAttempt) {
 	c.unlock(post)
 }
 
-// rxReadReply reads until the first reply can be judged (rxJudgeReply) or the
-// connection ends (its deadline is the plan's). It keeps exactly the bytes read, and the
-// error that ended the reading, which the client gets after the bytes.
-func rxReadReply(conn net.Conn) ([]byte, rxReplyVerdict, error) {
+// witnessRead reads on the reply of a witness whose read the commit cut short on the
+// client's goroutine, up to the witness's end.
+func (c *rxRelayConn) witnessRead(a *rxAttempt, have []byte) {
+	c.mu.Lock()
+	conn, end := a.conn, a.witEnd
+	c.mu.Unlock()
+	_ = conn.SetReadDeadline(end)
+	_, verdict, err := rxReadReply(conn, have)
+	c.witnessDone(a, verdict == rxReplyMore, err)
+}
+
+// rxReadReply reads, after the bytes in have, until the first reply can be judged
+// (rxJudgeReply) or the connection ends (its deadline is the plan's). It keeps exactly
+// the bytes read, and the error that ended the reading, which the client gets after the
+// bytes.
+func rxReadReply(conn net.Conn, have0 []byte) ([]byte, rxReplyVerdict, error) {
 	b := buf.NewSize(rxReplyReadSize)
 	defer b.Release()
 	p := b.FreeBytes()
-	have := 0
+	have := copy(p, have0)
 	verdict := rxReplyMore
+	if have > 0 {
+		verdict = rxJudgeReply(p[:have])
+	}
 	var err error
 	for verdict == rxReplyMore && err == nil {
 		if have == len(p) { // no ServerHello is this big
@@ -744,6 +785,12 @@ func (c *rxRelayConn) commitLocked(w *rxAttempt, mode rxCommitMode, now time.Tim
 		recs = make([]rxRec, len(c.attempts))
 		for i, a := range c.attempts {
 			recs[i] = c.recLocked(a)
+			switch a.state {
+			case rxAtDialing, rxAtReading: // its budget over without a reply: a cue
+				recs[i].silent = a.budget > 0 && now.Sub(a.start) >= a.budget
+			case rxAtTimedOut:
+				recs[i].silent = true
+			}
 		}
 	}
 	if w.state.live() {
@@ -776,17 +823,25 @@ func (c *rxRelayConn) commitLocked(w *rxAttempt, mode rxCommitMode, now time.Tim
 	var cancels []context.CancelFunc
 	var closes []io.Closer
 	var witnesses []*rxAttempt
-	var dialStops []func() // witnesses still dialing: their dial stops at the end of the budget
+	var dialStops []func() // witnesses still dialing: their dial stops at the plan's deadline
 	var dialStopIn []time.Duration
+	var earlyAt time.Time // when the last witness's budget is over: the cues are due
 	for _, a := range c.attempts {
 		if a != w && mode == rxCommitValid && recs != nil && rxWitnessable(a, w, now) {
-			a.state, a.witEnd = rxAtWitness, a.start.Add(a.budget)
+			a.state, a.witEnd = rxAtWitness, c.deadline
 			c.endLocked(a)
-			if a.conn != nil { // reading its reply: stop at the end of its budget
+			switch {
+			case a.conn != nil && a.inline: // the client's goroutine reads: cut it short, hand it off
+				a.handoff = true
+				_ = a.conn.SetReadDeadline(now)
+			case a.conn != nil: // reading its reply: stop at the plan's deadline
 				_ = a.conn.SetReadDeadline(a.witEnd)
-			} else {
+			default:
 				dialStops = append(dialStops, a.cancel)
 				dialStopIn = append(dialStopIn, a.witEnd.Sub(now))
+			}
+			if end := a.start.Add(a.budget); end.After(earlyAt) {
+				earlyAt = end
 			}
 			witnesses = append(witnesses, a)
 			continue
@@ -832,7 +887,7 @@ func (c *rxRelayConn) commitLocked(w *rxAttempt, mode rxCommitMode, now time.Tim
 			c.late = &rxLate{recs: recs, w: wRec, commitAt: now}
 		}
 		if len(witnesses) > 0 {
-			c.wit = &rxWitnesses{recs: recs, w: wRec, commitAt: now, n: len(witnesses)}
+			c.wit = &rxWitnesses{recs: recs, w: wRec, commitAt: now, n: len(witnesses), earlyAt: earlyAt}
 		}
 	}
 	// the group is needed until this post, the late proofs and the witnesses are done
@@ -869,8 +924,17 @@ func (c *rxRelayConn) commitLocked(w *rxAttempt, mode rxCommitMode, now time.Tim
 		for i, stop := range dialStops {
 			time.AfterFunc(dialStopIn[i], stop)
 		}
-		if mode == rxCommitValid && recs != nil && len(witnesses) == 0 {
+		switch {
+		case mode != rxCommitValid || recs == nil:
+		case len(witnesses) == 0:
+			c.cue(recs, wRec, now)
 			c.settle(recs, wRec, now, now)
+		default: // the witnesses' cues when their budgets are over (or, all done, earlier)
+			if d := earlyAt.Sub(time.Now()); d > 0 {
+				time.AfterFunc(d, c.cueWitnessed)
+			} else {
+				c.cueWitnessed()
+			}
 		}
 		c.drop()
 	}
@@ -894,13 +958,13 @@ func (c *rxRelayConn) drop() {
 }
 
 // rxWitnessable reports whether loser a, at the commit of w, could still be proven bad
-// by w if it used up its budget: dialing or reading its reply, budget not over, w
-// started no earlier and answered within that budget, a different node.
+// by w if it gives no reply up to the plan's deadline: dialing or reading its reply, w
+// started no earlier and answered within a's budget, a different node.
 func rxWitnessable(a, w *rxAttempt, now time.Time) bool {
 	if a.state != rxAtDialing && a.state != rxAtReading {
 		return false
 	}
-	if a.budget <= 0 || now.Sub(a.start) >= a.budget || w.start.Before(a.start) || now.Sub(w.start) > a.budget {
+	if a.budget <= 0 || w.start.Before(a.start) || now.Sub(w.start) > a.budget {
 		return false
 	}
 	return a.cand.leaf != w.cand.leaf && a.cand.leaf.Name() != w.cand.leaf.Name()
@@ -933,9 +997,20 @@ func (c *rxRelayConn) witnessDone(a *rxAttempt, proven bool, err error) {
 	if wit != nil {
 		r := &wit.recs[a.idx]
 		r.state, r.end, r.err, r.connected = a.state, a.end, err, a.connected
+		// a cue when nothing came within its budget: an answer after it only lost the race
+		r.silent = proven || !now.Before(a.start.Add(a.budget))
 		if wit.n--; wit.n == 0 {
 			c.wit = nil
+			var cues func()
+			if !wit.early {
+				wit.early = true
+				recs := append([]rxRec(nil), wit.recs...)
+				cues = func() { c.cue(recs, wit.w, wit.commitAt) }
+			}
 			settle = func() {
+				if cues != nil {
+					cues()
+				}
 				c.settle(wit.recs, wit.w, wit.commitAt, wit.commitAt)
 				c.drop()
 			}
@@ -951,9 +1026,43 @@ func (c *rxRelayConn) witnessDone(a *rxAttempt, proven bool, err error) {
 	}
 }
 
+// cueWitnessed hands out the cues of a race won while witnesses ran: when the last
+// witness's budget is over, a witness still running counts as silent.
+func (c *rxRelayConn) cueWitnessed() {
+	c.mu.Lock()
+	wit := c.wit
+	if wit == nil || wit.early { // all done meanwhile: the last one gave the cues
+		c.mu.Unlock()
+		return
+	}
+	wit.early = true
+	recs := append([]rxRec(nil), wit.recs...)
+	for i := range recs {
+		if r := &recs[i]; r.state == rxAtDialing || r.state == rxAtReading { // a witness still at it
+			r.silent = true
+		}
+	}
+	c.mu.Unlock()
+	c.cue(recs, wit.w, wit.commitAt)
+}
+
+// cue hands out the member cues of a fixed winner (see the file comment): a member whose
+// attempts all gave cues may be verified. It blames nobody.
+func (c *rxRelayConn) cue(recs []rxRec, w rxRec, tw time.Time) {
+	c.mu.Lock()
+	s := c.s
+	c.mu.Unlock()
+	if s == nil || c.target == "" || !s.genIs(c.gen) {
+		return
+	}
+	for _, m := range rxMembersProven(recs, w, rxCued(recs, w, tw)) {
+		s.memberCue(m, c.target, w.cand.member)
+	}
+}
+
 // settle hands out the proofs of a fixed winner and logs a relay.
 func (c *rxRelayConn) settle(recs []rxRec, w rxRec, commitAt, tw time.Time) {
-	proven := rxProven(recs, w, commitAt, tw)
+	proven := rxProven(recs, w, tw)
 	c.mu.Lock()
 	s := c.s
 	c.mu.Unlock()
@@ -972,6 +1081,11 @@ func (c *rxRelayConn) settle(recs []rxRec, w rxRec, commitAt, tw time.Time) {
 	if len(proven) == 0 || c.target == "" || !s.genIs(c.gen) {
 		return
 	}
+	if s.cooling() { // a widespread problem: nobody is blamed (the cues still go)
+		log.Debugln("[SmartLite] %s: %d attempt(s) failed for %s, not blamed: widespread problem",
+			s.f.Name(), len(proven), c.target)
+		return
+	}
 	// node proofs within the winner's url-test member go to that group
 	for _, r := range proven {
 		if r.cand.inner != nil && r.cand.inner == w.cand.inner {
@@ -979,6 +1093,18 @@ func (c *rxRelayConn) settle(recs []rxRec, w rxRec, commitAt, tw time.Time) {
 		}
 	}
 	// member proofs: every other member whose attempts were all proven bad
+	for _, m := range rxMembersProven(recs, w, proven) {
+		s.memberProof(m, c.target, w.cand.member)
+	}
+}
+
+// rxMembersProven returns the members other than the winner's whose attempts in recs are
+// all in proven, in plan order.
+func rxMembersProven(recs []rxRec, w rxRec, proven []rxRec) []C.Proxy {
+	if len(proven) == 0 {
+		return nil
+	}
+	var out []C.Proxy
 	for i, r := range recs {
 		m := r.cand.member
 		if m == w.cand.member || rxSeenMember(recs[:i], m) {
@@ -992,9 +1118,10 @@ func (c *rxRelayConn) settle(recs []rxRec, w rxRec, commitAt, tw time.Time) {
 			}
 		}
 		if all {
-			s.memberProof(m, c.target, w.cand.member)
+			out = append(out, m)
 		}
 	}
+	return out
 }
 
 func rxSeenMember(recs []rxRec, m C.Proxy) bool {
@@ -1015,25 +1142,38 @@ func rxInRecs(recs []rxRec, idx int) bool {
 	return false
 }
 
-// rxProven returns the attempts the winner w proves bad (see the file comment).
-func rxProven(recs []rxRec, w rxRec, commitAt, tw time.Time) []rxRec {
+// rxFair reports whether winner w, which answered at tw, can speak for loser r (on
+// another node): started no earlier, answered within r's budget of its own start.
+func rxFair(r, w rxRec, tw time.Time) bool {
+	return r.budget > 0 && !w.start.Before(r.start) && tw.Sub(w.start) <= r.budget
+}
+
+// rxSameNode reports whether r is w or dialed w's node: the same node is no control for
+// itself.
+func rxSameNode(r, w rxRec) bool {
+	return r.idx == w.idx || r.cand.leaf == w.cand.leaf || r.cand.leaf.Name() == w.cand.leaf.Name()
+}
+
+// rxCued returns the attempts that give a cue against their node (see the file
+// comment): failed outright, or silent for their whole budget while w answered fairly.
+func rxCued(recs []rxRec, w rxRec, tw time.Time) []rxRec {
 	var out []rxRec
 	for _, r := range recs {
-		if r.idx == w.idx || r.cand.leaf == w.cand.leaf || r.cand.leaf.Name() == w.cand.leaf.Name() {
-			continue // the same node is no control for itself
-		}
-		switch r.state {
-		case rxAtFailed:
+		if !rxSameNode(r, w) && (r.state == rxAtFailed || (r.silent && rxFair(r, w, tw))) {
 			out = append(out, r)
-		case rxAtDialing, rxAtReading, rxAtTimedOut: // an unfinished replay proves nothing
-			at := commitAt
-			if r.end.After(at) { // a witness, ended after the commit
-				at = r.end
-			}
-			if r.budget > 0 && at.Sub(r.start) >= r.budget &&
-				!w.start.Before(r.start) && tw.Sub(w.start) <= r.budget {
-				out = append(out, r)
-			}
+		}
+	}
+	return out
+}
+
+// rxProven returns the attempts the winner w proves bad (see the file comment): failed
+// outright, or no reply up to the plan's deadline (timed out) while w answered fairly. A
+// loser cancelled at the commit, or a witness that answered later, only lost the race.
+func rxProven(recs []rxRec, w rxRec, tw time.Time) []rxRec {
+	var out []rxRec
+	for _, r := range recs {
+		if !rxSameNode(r, w) && (r.state == rxAtFailed || (r.state == rxAtTimedOut && rxFair(r, w, tw))) {
+			out = append(out, r)
 		}
 	}
 	return out
@@ -1221,7 +1361,7 @@ func (c *rxRelayConn) firstWriteLocked(b []byte) (int, error) {
 	cur := c.cur
 	c.bumpLocked() // routes that connected meanwhile wait in run: they replay now
 	c.mu.Unlock()
-	c.service(cur) // the first route is served here: no goroutine of its own
+	c.service(cur, true) // the first route is served here: no goroutine of its own
 
 	c.mu.Lock()
 	for {
@@ -1308,7 +1448,9 @@ func (c *rxRelayConn) settleLate(late *rxLate) {
 	}
 	c.late = nil
 	c.mu.Unlock()
-	c.settle(late.recs, late.w, late.commitAt, time.Now())
+	tw := time.Now()
+	c.cue(late.recs, late.w, tw)
+	c.settle(late.recs, late.w, late.commitAt, tw)
 	c.drop()
 }
 
@@ -1382,7 +1524,7 @@ func (c *rxRelayConn) Close() error {
 	for _, a := range c.attempts {
 		if a.state == rxAtWitness {
 			// the race is over: a witness's evidence does not depend on the client, so
-			// it runs to the end of its budget (at most T0) and closes itself
+			// it runs up to the plan's deadline at the latest and closes itself
 			continue
 		}
 		cancels = append(cancels, a.cancel)

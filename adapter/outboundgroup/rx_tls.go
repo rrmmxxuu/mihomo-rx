@@ -13,7 +13,9 @@ package outboundgroup
 // A reply wins only with a whole ServerHello: its handshake message collected from
 // handshake records (one or several), at most rxServerHelloMax bytes, that parses, and
 // then more of the server's flight (§15): a further record header after the record the
-// ServerHello ends in, or, when that record carries more handshake messages after it
+// ServerHello ends in (a plausible one: content type 20-23, version 3.x, a length of 1
+// to 2^14+256; other bytes there make the reply invalid), or, when that record carries
+// more handshake messages after it
 // (TLS 1.2 may put its whole flight in one record), that record complete. A bare
 // ServerHello is provisional (rxReplyHello): every server sends more right after it (a
 // TLS 1.3 server its CCS or encrypted flight, a TLS 1.2 one its Certificate... or, when
@@ -218,6 +220,37 @@ var rxHRRRandom = [32]byte{
 // records, wins once it is whole, parses and more of the server's flight came after it
 // (see the file comment); a whole one with nothing after it yet is rxReplyHello.
 func rxJudgeReply(b []byte) rxReplyVerdict {
+	v, _ := rxJudgeReplyTail(b)
+	return v
+}
+
+// rxFollowMax bounds the record after a ServerHello: a TLS 1.3 TLSCiphertext (2^14 +
+// 256), above a TLS 1.2 flight's plaintext records.
+const rxFollowMax = 16384 + 256
+
+// rxFollowHeader judges the bytes after the ServerHello's record: they must start a
+// plausible TLS record (content type 20-23, version 3.x, a length of 1 to rxFollowMax).
+// whole: its header is complete.
+func rxFollowHeader(h []byte) (ok, whole bool) {
+	if len(h) >= 1 && (h[0] < 20 || h[0] > 23) {
+		return false, false
+	}
+	if len(h) >= 2 && h[1] != 0x03 {
+		return false, false
+	}
+	if len(h) >= 3 && h[2] > 0x04 {
+		return false, false
+	}
+	if len(h) < 5 {
+		return true, false
+	}
+	l := int(h[3])<<8 | int(h[4])
+	return l >= 1 && l <= rxFollowMax, true
+}
+
+// rxJudgeReplyTail is rxJudgeReply; for rxReplyHello, tail tells that the ServerHello's
+// record carries more after it (a TLS 1.2 flight in one record) and is not whole yet.
+func rxJudgeReplyTail(b []byte) (v rxReplyVerdict, tail bool) {
 	var hs [4]byte // the handshake header, once collected
 	got := 0       // handshake bytes seen so far
 	msgEnd := -1   // handshake bytes up to the end of the ServerHello, once known
@@ -226,14 +259,14 @@ func rxJudgeReply(b []byte) rxReplyVerdict {
 		if len(b)-off < 5 {
 			h := b[off:]
 			if (len(h) >= 1 && h[0] != rxTLSHandshake) || (len(h) >= 2 && h[1] != 0x03) {
-				return rxReplyInvalid
+				return rxReplyInvalid, false
 			}
-			return rxReplyMore
+			return rxReplyMore, false
 		}
 		h := b[off : off+5]
 		rl := int(h[3])<<8 | int(h[4])
 		if h[0] != rxTLSHandshake || h[1] != 0x03 || rl == 0 || rl > rxTLSRecordMax {
-			return rxReplyInvalid
+			return rxReplyInvalid, false
 		}
 		rec := b[off+5:]
 		if len(rec) > rl {
@@ -244,12 +277,12 @@ func rxJudgeReply(b []byte) rxReplyVerdict {
 				hs[got] = x
 				got++
 				if got == 1 && x != rxHSServerHello {
-					return rxReplyInvalid
+					return rxReplyInvalid, false
 				}
 				if got == 4 {
 					l := int(hs[1])<<16 | int(hs[2])<<8 | int(hs[3])
 					if l < rxServerHelloMin || l > rxServerHelloMax {
-						return rxReplyInvalid
+						return rxReplyInvalid, false
 					}
 					msgEnd = 4 + l
 					body = make([]byte, 0, l)
@@ -260,25 +293,28 @@ func rxJudgeReply(b []byte) rxReplyVerdict {
 			got++
 			if got == msgEnd {
 				if !rxServerHelloParses(body) {
-					return rxReplyInvalid
+					return rxReplyInvalid, false
 				}
 				if [32]byte(body[2:34]) == rxHRRRandom { // the client sends a new ClientHello first
-					return rxReplyValid
+					return rxReplyValid, false
 				}
 				if i+1 < rl { // more handshake messages in its record: won once it is whole
 					if len(rec) == rl {
-						return rxReplyValid
+						return rxReplyValid, false
 					}
-					return rxReplyHello
+					return rxReplyHello, true
 				}
-				if len(b)-(off+5+rl) >= 5 { // the next record's header
-					return rxReplyValid
+				switch ok, whole := rxFollowHeader(b[off+5+rl:]); { // the next record's header
+				case !ok:
+					return rxReplyInvalid, false
+				case whole:
+					return rxReplyValid, false
 				}
-				return rxReplyHello
+				return rxReplyHello, false
 			}
 		}
 		if len(rec) < rl {
-			return rxReplyMore // the rest of this record is still to come
+			return rxReplyMore, false // the rest of this record is still to come
 		}
 		off += 5 + rl
 	}

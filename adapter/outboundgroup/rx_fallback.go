@@ -138,6 +138,8 @@ type rxMember struct {
 	lastHold  time.Duration // the hold of its last return: a degrade within twice that backs off
 	lastRound time.Time     // its last regression round
 	confirm   *rxConfirm    // a degrade waiting for its confirm (the member is suspect meanwhile)
+	heldCue   string        // a cue that came while the confirm waited: taken up when it ends without a degrade
+	heldBy    C.Proxy       // that cue's rescuer
 
 	reg       rxRegKey // the path the passing rounds were measured on
 	regLeaf   string   // a streak carried over a reload: the name of its node (rx_carry.go)

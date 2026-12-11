@@ -146,7 +146,6 @@ type rxAttempt struct {
 	registered bool
 	witEnd     time.Time     // a witness: when it ends at the latest (the plan's deadline)
 	inline     bool          // served by the caller's own goroutine (the route that connected first)
-	handoff    bool          // an inline witness: its read is cut short and goes on in a goroutine of its own
 	stallFor   time.Duration // a provisional ServerHello (§15): its stall budget, once set
 	lastByte   time.Time     // a provisional ServerHello: when its last byte came
 	stalled    bool          // nothing came after its ServerHello within stallFor
@@ -734,13 +733,12 @@ func (c *rxRelayConn) service(a *rxAttempt, inline bool) {
 
 	c.mu.Lock()
 	if a.state == rxAtWitness { // lost meanwhile: an answer clears it, none proves it
-		// the client's goroutine goes back to it, only when the read was cut short by
-		// the hand-off's own deadline: EOF and every other error are final (a pooled
-		// transport such as Snell may reuse the connection once it saw EOF, so no read
-		// may be pending on it then)
-		handoff := a.handoff
-		a.handoff = false
-		if handoff && verdict.pending() && rxIsTimeout(err) && time.Now().Before(a.witEnd) {
+		// a read cut short by a deadline before the witness's end (the hand-off's, or a
+		// stall budget's that ran out while the commit set the witness's) goes on in a
+		// goroutine of its own: only nothing up to witEnd proves it. EOF and every other
+		// error are final (a pooled transport such as Snell may reuse the connection once
+		// it saw EOF, so no read may be pending on it then)
+		if verdict.pending() && rxIsTimeout(err) && time.Now().Before(a.witEnd) {
 			c.mu.Unlock()
 			go c.witnessRead(a, reply)
 			return
@@ -811,24 +809,36 @@ func (c *rxRelayConn) onHello(a *rxAttempt, conn C.Conn, sent, dl time.Time) {
 // rxReadReply reads, after the bytes in have, until the first reply can be judged
 // (rxJudgeReply) or the connection ends (its deadline is the plan's). It keeps exactly
 // the bytes read, and the error that ended the reading, which the client gets after the
-// bytes. onHello (if set) runs after each read that leaves a provisional ServerHello; a
-// provisional one that fills the buffer wins.
+// bytes. onHello (if set) runs after each read that leaves a provisional ServerHello.
+//
+// The buffer full: a provisional ServerHello whose record goes on past it wins once one
+// more byte of that record comes (an EOF, a stall or an error instead is a failure, in
+// the same read as the bytes that filled it or the next); anything else is invalid (no
+// reply this big can be judged).
 func rxReadReply(conn net.Conn, have0 []byte, onHello func()) ([]byte, rxReplyVerdict, error) {
 	b := buf.NewSize(rxReplyReadSize)
 	defer b.Release()
 	p := b.FreeBytes()
 	have := copy(p, have0)
-	verdict := rxReplyMore
+	verdict, tail := rxReplyMore, false
 	if have > 0 {
-		verdict = rxJudgeReply(p[:have])
+		verdict, tail = rxJudgeReplyTail(p[:have])
 	}
 	var err error
+	var more []byte // the byte past the full buffer that decides it
 	for verdict.pending() && err == nil {
 		if have == len(p) {
-			if verdict == rxReplyHello {
-				verdict = rxReplyValid // a ServerHello, and more of its record than the buffer holds
-			} else {
-				verdict = rxReplyInvalid // no ServerHello is this big
+			if verdict != rxReplyHello || !tail {
+				verdict = rxReplyInvalid
+				break
+			}
+			var x [1]byte
+			var n int
+			for n == 0 && err == nil {
+				n, err = conn.Read(x[:])
+			}
+			if n > 0 {
+				verdict, more = rxReplyValid, x[:n]
 			}
 			break
 		}
@@ -836,7 +846,7 @@ func rxReadReply(conn net.Conn, have0 []byte, onHello func()) ([]byte, rxReplyVe
 		n, err = conn.Read(p[have:])
 		have += n
 		if n > 0 {
-			verdict = rxJudgeReply(p[:have])
+			verdict, tail = rxJudgeReplyTail(p[:have])
 			if verdict == rxReplyHello && onHello != nil {
 				onHello()
 			}
@@ -845,7 +855,7 @@ func rxReadReply(conn net.Conn, have0 []byte, onHello func()) ([]byte, rxReplyVe
 	if have == 0 {
 		return nil, verdict, err
 	}
-	return append([]byte(nil), p[:have]...), verdict, err
+	return append(append(make([]byte, 0, have+len(more)), p[:have]...), more...), verdict, err
 }
 
 // commitLocked fixes the winner. The winner leaves the plan's deadline for the caller's
@@ -903,7 +913,6 @@ func (c *rxRelayConn) commitLocked(w *rxAttempt, mode rxCommitMode, now time.Tim
 			c.endLocked(a)
 			switch {
 			case a.conn != nil && a.inline: // the client's goroutine reads: cut it short, hand it off
-				a.handoff = true
 				_ = a.conn.SetReadDeadline(now)
 			case a.conn != nil: // reading its reply: stop at the plan's deadline
 				_ = a.conn.SetReadDeadline(a.witEnd)

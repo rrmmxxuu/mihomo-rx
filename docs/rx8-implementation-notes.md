@@ -854,7 +854,7 @@ pmtu-blackhole 实验中，rx8e 有 727/3034 次失败，rx8/rx8d 是 0。差别
 
 - ServerHello 完整、能解析、不是 HRR，但后面还没有更多数据时，判为新结论 `rxReplyHello`（暂定）。这时不提交，也不向客户端转发任何字节。
 - **赢**：
-  - ServerHello 所在记录之后，又收到一个完整的记录头（5 字节；类型不限，CCS、加密记录或握手记录都算）；
+  - ServerHello 所在记录之后，又收到一个完整且合理的记录头（5 字节）：内容类型 20–23（CCS、alert、握手、加密记录），版本 0x03 0x00–0x04，长度 1 到 2^14+256（`rxFollowHeader`）。不合理的字节（如 "HTTP/"、超长记录）让回复无效（`rxAtInvalid`），不算赢；头只到一部分时，已到的字节也按这几条检查；
   - 或者 ServerHello 所在记录里后面还有握手消息（TLS 1.2 常把 ServerHello、Certificate……、ServerHelloDone 放进同一条记录），并且这条记录已经收完整。
 
   满足任一条件后，缓冲的字节照常转发并提交。
@@ -867,8 +867,10 @@ pmtu-blackhole 实验中，rx8e 有 727/3034 次失败，rx8/rx8d 是 0。差别
 
   停顿和"没有回复"一样处理：胜者公平（开始不早于它，并在它的预算内回答）时，它是证据（按目标回避，以及内层 `chargeIf`），同时也是线索。中继日志写成 "stalled after its ServerHello (…)"。
 - **停顿预算**：`rxStallBudget` = clamp(2 × 这次 ServerHello 用的时间, 300 ms, 1000 ms)。ServerHello 用的时间从重放 ClientHello 的写入开始算，到 ServerHello 完整为止。这是这条路由对这个目标的实测往返时间。如果代理是在第一次写入时才连目标，这个时间还包括代理连目标的时间，所以预算偏宽。没有改用 url-test 的中位延迟：它不是这个目标的路径。常量：`rxStallMin` = 300 ms，`rxStallMax` = 1 s。
-- **缓冲上限**：`rxReplyReadSize` = 16 KiB。暂定时缓冲已满（ServerHello 所在记录比缓冲还大，记录最多 18 KiB），算赢。不是暂定时缓冲满，和以前一样算无效。
-- **期限竞争**：`onHello` 在 `c.mu` 内设读期限，而且只在状态是 `rxAtReading` 时设。提交在同一把锁内给输家设交接或见证期限，所以停顿期限不会盖掉交接期限。见证不用停顿预算：暂定的见证一直读到 witEnd，到时候还没有更多数据就算被证明。交接时，暂定和 `rxReplyMore` 一样可以续读（`verdict.pending()`）。EOF 和其他错误仍然是最终结果（§14 第 1 项）。
+- **缓冲上限**：`rxReplyReadSize` = 16 KiB。缓冲满时：
+  - ServerHello 所在记录还没收完、后面还有内容（`rxJudgeReplyTail` 的 tail，记录最多 18 KiB）：再读 1 个字节。读到就算赢，这个字节也交给客户端；读到 EOF、停顿或其他错误，就是失败。EOF 和填满缓冲的字节在同一次读里到，还是在下一次读里到，结论一样；
+  - 其他情况（包括正好填满缓冲、后面什么都没有的暂定 ServerHello）：无效，和以前"没有这么大的 ServerHello"一样。
+- **期限竞争**：`onHello` 在 `c.mu` 内设读期限，而且只在状态是 `rxAtReading` 时设。提交在同一把锁内给输家设交接或见证期限，所以停顿期限不会盖掉交接期限。见证不用停顿预算：暂定的见证一直读到 witEnd，到时候还没有更多数据才算被证明。见证的读在 witEnd 之前超时，都只是被更早的期限打断：可能是交接的期限，也可能是提交改期限时刚好到期的停顿期限。这时它在自己的 goroutine 里继续读到 witEnd（不再只限内联交接，`handoff` 字段已删）。EOF 和其他错误仍然是最终结果（§14 第 1 项）。
 - **不变**：
   - 非 TLS 的第一个回复；
   - ServerHello 之后 EOF 或其他错误：和以前的部分回复一样，算失败，回复保留给 §12.3；
@@ -895,6 +897,19 @@ pmtu-blackhole 实验中，rx8e 有 727/3034 次失败，rx8/rx8d 是 0。差别
 
 - TestRXRelayServerHelloNoAddedLatency：从服务端写到客户端读完，30 次的中位数。本分支约 5 µs，c4d8ec81 约 5 µs，增加的延迟约等于 0。
 - c4d8ec81 上（同样的测试文件，再加一个只补名字的 shim）：ThenStall 4 个子测试、Raced、"下一条记录在预算之后"、"记录只到一部分"、TestRXJudgeReply 都失败。HRR、TLS 1.2 完整和简略、分开到达、缓冲上限这几个本来就会赢，在旧代码上也通过。
+
+### 审计修复（23bcee9c 之后）
+
+Codex 对 23bcee9c 和 0f18ebd2 的审计测试（原样断言错误行为）改成了 rx_audit_test.go 里的回归测试，断言正确行为：
+- TestRXAuditFollowupFraming：
+  - "HTTP/"、超长记录、长度为 0、类型 24、版本 3.5 或 2.x 都无效；
+  - alert 和长度 2^14+256 的记录算赢；
+  - 合理的半个头仍是暂定；
+  - 正好填满缓冲的单独 ServerHello 无效；
+  - 记录跨过缓冲：EOF 不管同读还是下一读，都是失败；再来一个字节就赢，并保留这个字节。
+- TestRXAuditBackgroundWitnessPreviousTimeout（goroutine 路径）：暂定的见证在 450 ms 后收到 CCS，没被证明。旧代码里，停顿期限的超时和提交设见证期限赛跑，见证会被判成被证明。
+- TestRXAuditWinningReplyAndDeadline：审计的对照，原样保留。
+- 在 0f18ebd2 上，前两个（以及 §16 的两个）都失败，对照通过。
 
 ### 未验证 / 疑点
 
@@ -928,6 +943,29 @@ pmtu-blackhole 实验中，rx8e 有 727/3034 次失败，rx8/rx8d 是 0。差别
 
 其他分支不变：仍然失败且对照通过就降级；无法判定或没有对照通过就是 refuted。
 
+### 确认用成员当前的选择（审计第 2 项）
+
+确认时先取 `firstPath(m)`。成员的 url-test 自验证以来重新选过（选择代次变了），就只测当前节点，不再测验证时冻结的路径（那些路径说明不了当前选择）。当前节点通过，就按瞬时故障处理，但仍受上面的自身证据规则约束（看的就是当前节点的常规测速）；当前节点也失败且对照通过，就降级。
+
+### 确认期间被丢掉的线索（审计第 3 项）
+
+成员等待确认时是 suspect，这期间到达的线索（例如 "failed for 2 targets"）在 `cue` 里会被丢掉。现在把它记在 `heldCue`/`heldBy`。确认结束时：
+- 降级：丢弃这条线索；
+- 其他结果（瞬时故障、证据保留、无法判定）：马上用这条线索重新入队验证（`enqueueLocked`）。它不受安静期限制，因为它早于这次结论。没有固定（pin）才这样做。
+- 冷却开始（`coolStartLocked`）时，和确认一起清掉。
+
+确认结束后各种结果下的成员状态，以及 plan() 是否把它当作可用（`eligibleLocked`）：
+
+| 结果 | 状态 | 可用 |
+|---|---|---|
+| 降级 | Degraded | 否 |
+| 瞬时故障 | Good（原来是 Unknown 时） | 是 |
+| 证据保留，没有被丢掉的线索 | 原来的状态（Unknown 或 Good），不 suspect，证据和回避都在 | Unknown 只在外层测速存活时可用，Good 可用；被回避的目标照旧跳过它 |
+| 无法判定，或没有对照通过 | 原来的状态，有 `refutedAt` 安静期 | 同上 |
+| 有被丢掉的线索（非降级结果） | 马上重新验证，suspect | 验证结束前不可用；验证再给出上面某个结果 |
+
+只考虑 rx url-test 内层：我们的内层组都是 rx url-test（`failover: true`）。普通 url-test 内层的情况（审计的 TestRXAuditConfirmPlainURLTest）没有处理。
+
 ### 测试（rx_confirm_b_test.go）
 
 - TestRXConfirmNotTransientNodeFailing：url-test 的两个节点最近一次常规测速都失败了，所以 url-test 停在 l1。确认时 l1 探测通过，结果不是瞬时故障，回避保留。
@@ -936,6 +974,9 @@ pmtu-blackhole 实验中，rx8e 有 727/3034 次失败，rx8/rx8d 是 0。差别
 - TestRXConfirmTransientOtherProofs（反例）：确认窗口里只有别的成员的证据。结果仍判为瞬时故障。
 - TestRXConfirmTransient 本身也是反例：唯一的证据早于验证。结果仍判为瞬时故障。
 - 变异检查：去掉新分支后，两个正例都失败，反例都通过。
+- rx_audit_test.go：
+  - TestRXAuditConfirmStaleSelection：url-test 改选了健康的 l2，确认测的是 l2，结果是瞬时故障（Good）；改选后的节点也失败时降级。
+  - TestRXAuditConfirmDroppedCue：确认窗口里来的 "failed for 2 targets" 在确认后马上验证。探测记录是 [m, m]，最后 Good、refuted，b.example 的回避保留。反例：窗口里没有线索时，只测一次。
 
 ### 未验证 / 疑点
 

@@ -350,6 +350,9 @@ func (s *rxFb) cue(m C.Proxy, why string, rescuer C.Proxy) {
 		return
 	}
 	if ms.verifying {
+		if ms.confirm != nil { // taken up when the confirm ends without a degrade
+			ms.heldCue, ms.heldBy = why, rescuer
+		}
 		s.mu.Unlock()
 		return
 	}
@@ -434,6 +437,7 @@ func (s *rxFb) coolStartLocked(now time.Time) int {
 			continue
 		}
 		ms.verifying, ms.confirm = false, nil // its queued or running verification: dropped by the generation
+		ms.heldCue, ms.heldBy = "", nil
 		if ms.state != rxDegraded {
 			ms.epEnd, ms.badSince, ms.lastBad = now, time.Time{}, time.Time{}
 		}
@@ -979,9 +983,16 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 		defer s.verifyDone()
 	}
 	limit := 2 * s.goodDelay
-	results := make([]rxMeasured, len(c.paths))
+	// the member's choice now (§16): a url-test that chose again since the verification
+	// is measured on its current node, the frozen paths say nothing of it
+	paths := c.paths
+	cur := s.firstPath(m)
+	if cur.inner != nil && len(paths) > 0 && paths[0].inner == cur.inner && cur.sel != paths[0].sel {
+		paths = []rxPath{cur}
+	}
+	results := make([]rxMeasured, len(paths))
 	var wg sync.WaitGroup
-	for i, p := range c.paths {
+	for i, p := range paths {
 		i, p := i, p
 		wg.Add(1)
 		go func() {
@@ -1003,7 +1014,7 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 	// the control again; failing, the verification's other later controls in turn
 	var ctl rxMeasured
 	var used *rxControl
-	if bad == len(c.paths) && s.ctx.Err() == nil {
+	if bad == len(paths) && s.ctx.Err() == nil {
 		d, err := s.measure(c.control.path.leaf)
 		ctl = rxMeasured{path: c.control.path, delay: d, err: err}
 		if ctl.within(limit) && s.stillOn(c.control.p, c.control.path, true) {
@@ -1022,7 +1033,7 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 	}
 	proxies := s.f.GetProxies(false)
 	decidable := rxIsMember(m, proxies)
-	for _, p := range c.paths {
+	for _, p := range paths {
 		decidable = decidable && s.stillOn(m, p, false)
 	}
 	if used != nil && !rxIsMember(used.p, proxies) {
@@ -1031,9 +1042,9 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 	// a passing probe is no transient while the member's url-test has its current node
 	// failing its regular tests (§16)
 	nodeFailing := ""
-	if fp := s.firstPath(m); fp.inner != nil {
-		if h := rxHistoryFor(fp.leaf, fp.inner.testUrl); len(h) > 0 && h[len(h)-1].Delay == 0 {
-			nodeFailing = fp.leaf.Name()
+	if cur.inner != nil {
+		if h := rxHistoryFor(cur.leaf, cur.inner.testUrl); len(h) > 0 && h[len(h)-1].Delay == 0 {
+			nodeFailing = cur.leaf.Name()
 		}
 	}
 
@@ -1045,6 +1056,8 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 	}
 	ms.confirm = nil
 	ms.verifying = false
+	held, heldBy := ms.heldCue, ms.heldBy
+	ms.heldCue, ms.heldBy = "", nil
 	if used != nil { // the control still a usable member now: not degraded, not suspect itself
 		if cm := s.peekLocked(used.p); cm != nil && (cm.state == rxDegraded || cm.verifying) {
 			used = nil
@@ -1057,14 +1070,15 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 		return
 	}
 	first := ms.badSince
+	var msg func()
 	switch {
-	case decidable && bad == len(c.paths) && ctlOK:
+	case decidable && bad == len(paths) && ctlOK:
 		ms.lastBad = sampleAt
 		detail := fmt.Sprintf("%s; still failing %ds after the first evidence [%s], control %s %s",
 			c.detail, int(sampleAt.Sub(first).Seconds()), strings.Join(parts, ", "), used.p.Name(), ctl)
 		s.degradeNowLocked(m, ms, c.why, detail, now)
 		return
-	case decidable && bad < len(c.paths) && (nodeFailing != "" || s.avoidedSinceLocked(m.Name(), c.armedAt) > 0):
+	case decidable && bad < len(paths) && (nodeFailing != "" || s.avoidedSinceLocked(m.Name(), c.armedAt) > 0):
 		// a path passes, but the member's own evidence says otherwise (§16): not
 		// degraded, and not cleared either - its proofs, avoidances and episode stay, and
 		// no quiet period, so its next evidence verifies it again
@@ -1075,10 +1089,11 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 		if n := s.avoidedSinceLocked(m.Name(), c.armedAt); n > 0 {
 			against = append(against, fmt.Sprintf("%d target(s) proven bad since the verification", n))
 		}
-		s.mu.Unlock()
-		log.Infoln("[SmartLite] %s: %s passing again [%s] but %s: not degraded, not a transient (%s)",
-			s.f.Name(), m.Name(), strings.Join(parts, ", "), strings.Join(against, ", "), c.why)
-	case decidable && bad < len(c.paths):
+		msg = func() {
+			log.Infoln("[SmartLite] %s: %s passing again [%s] but %s: not degraded, not a transient (%s)",
+				s.f.Name(), m.Name(), strings.Join(parts, ", "), strings.Join(against, ", "), c.why)
+		}
+	case decidable && bad < len(paths):
 		// bad, but not for long: no re-verification quiet (a flapping member is cued
 		// again by its next evidence); its proofs and per-target avoidances belonged to
 		// this blip
@@ -1088,15 +1103,31 @@ func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
 		if ms.state == rxUnknown {
 			ms.state = rxGood
 		}
-		s.mu.Unlock()
-		log.Infoln("[SmartLite] %s: %s transient, not degraded (%s; passing again %ds after the first evidence [%s]; %d per-target avoidance(s) taken back)",
-			s.f.Name(), m.Name(), c.why, int(now.Sub(first).Seconds()), strings.Join(parts, ", "), unavoided)
+		msg = func() {
+			log.Infoln("[SmartLite] %s: %s transient, not degraded (%s; passing again %ds after the first evidence [%s]; %d per-target avoidance(s) taken back)",
+				s.f.Name(), m.Name(), c.why, int(now.Sub(first).Seconds()), strings.Join(parts, ", "), unavoided)
+		}
 	default:
 		ms.refutedAt, ms.epEnd = now, now
 		ms.badSince, ms.lastBad = time.Time{}, time.Time{}
-		s.mu.Unlock()
-		log.Debugln("[SmartLite] %s: %s %s, confirm undecidable or no control passed (%s): not degraded",
-			s.f.Name(), m.Name(), c.why, strings.Join(parts, ", "))
+		msg = func() {
+			log.Debugln("[SmartLite] %s: %s %s, confirm undecidable or no control passed (%s): not degraded",
+				s.f.Name(), m.Name(), c.why, strings.Join(parts, ", "))
+		}
+	}
+	// a cue dropped while the confirm waited (the member was suspect) is taken up now:
+	// its verification starts at once (no quiet: it came before this outcome)
+	start, replay := false, held != "" && s.f.selected == ""
+	if replay {
+		start = s.enqueueLocked(ms, m, held, heldBy)
+	}
+	s.mu.Unlock()
+	msg()
+	if replay {
+		log.Debugln("[SmartLite] %s: %s %s while its confirm waited: verifying", s.f.Name(), m.Name(), held)
+	}
+	if start {
+		go s.verifyWorker()
 	}
 }
 

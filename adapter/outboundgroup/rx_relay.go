@@ -701,8 +701,13 @@ func (c *rxRelayConn) service(a *rxAttempt, inline bool) {
 
 	c.mu.Lock()
 	if a.state == rxAtWitness { // lost meanwhile: an answer clears it, none proves it
-		if a.handoff && verdict == rxReplyMore { // the client's goroutine goes back to it
-			a.handoff = false
+		// the client's goroutine goes back to it, only when the read was cut short by
+		// the hand-off's own deadline: EOF and every other error are final (a pooled
+		// transport such as Snell may reuse the connection once it saw EOF, so no read
+		// may be pending on it then)
+		handoff := a.handoff
+		a.handoff = false
+		if handoff && verdict == rxReplyMore && rxIsTimeout(err) && time.Now().Before(a.witEnd) {
 			c.mu.Unlock()
 			go c.witnessRead(a, reply)
 			return

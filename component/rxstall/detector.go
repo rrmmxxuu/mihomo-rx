@@ -131,8 +131,8 @@ type Detector struct {
 	slow  map[string]*list.Element // value *slowEnt, list ordered by expiry
 	order *list.List
 	agg   map[Pair][]aggEv
-	fired map[Pair]bool
-	marks [][2]string // host, port of this sweep's late answers
+	fired map[Pair]time.Time // when the pair last aggregated
+	marks [][2]string        // host, port of this sweep's late answers
 }
 
 // Builtin reports a built-in policy (not a proxy) as the leaf of a chain: its connections
@@ -152,7 +152,7 @@ func New(p Params) *Detector {
 		slow:  map[string]*list.Element{},
 		order: list.New(),
 		agg:   map[Pair][]aggEv{},
-		fired: map[Pair]bool{},
+		fired: map[Pair]time.Time{},
 	}
 }
 
@@ -371,8 +371,8 @@ func (d *Detector) closed(evs []Event, now time.Time, id string, st *connState) 
 }
 
 // expireAgg drops window events older than the window, and with an emptied window the
-// member's fired flag, before a sweep adds its own: a new burst after a quiet window
-// fires again.
+// pair's fire, before a sweep adds its own. A pair fires again a window after it fired
+// (aggregate), on the events since: a stall that goes on keeps aggregating.
 func (d *Detector) expireAgg(now time.Time) {
 	for m, evl := range d.agg {
 		i := 0
@@ -412,7 +412,7 @@ func (d *Detector) aggregate(evs []Event, now time.Time) []Event {
 			continue
 		}
 		d.agg[m] = evl
-		if d.fired[m] {
+		if at, ok := d.fired[m]; ok && now.Sub(at) < d.p.Window {
 			continue
 		}
 		doms, ips, conns := map[string]bool{}, map[string]bool{}, map[string]bool{}
@@ -425,7 +425,7 @@ func (d *Detector) aggregate(evs []Event, now time.Time) []Event {
 			}
 		}
 		if len(doms) >= d.p.AggDomains || len(ips) >= d.p.AggIPs {
-			d.fired[m] = true
+			d.fired[m] = now
 			var ts []string
 			for t := range doms {
 				ts = append(ts, t)

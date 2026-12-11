@@ -734,3 +734,112 @@ rx url-test 的状态（选中的节点、score window、按节点的 suspect/re
 - 确认窗口内成员一直 suspect。如果另一个成员在这期间被验证且没有对照通过，这个成员会算作 "suspect peer"，可能促成一次广泛冷却判定（与原来"正在验证"的成员相同）。
 - `time.AfterFunc` 的闭包让退役的组最多再保留 10 s（之后 confirmDue 看到 retired 直接返回）。
 - 降级期间才到的线索、失败的回归轮会延长 `lastBad`。回归轮之间（10/15 s）的坏不会被看到，所以坏的时长最多低估一个回归间隔。
+
+## 14. 评审 3 的修复（rx8-widespread：44d3d31c、12ed1561、a614905c、620cfb19）
+
+评审报告：Codex 第 3 轮，对象是 7992c5bf。评审用 overlay 写的复现测试改成了回归测试，放在 rx_review3_test.go 和 tunnel/rx_reload_test.go。
+
+### 1. 交接后，已经 EOF 的输家不再读第二次（44d3d31c，严重）
+
+- 问题：首路由客户端 goroutine 内联读取。后路取胜时，`commitLocked` 把首路的读期限设为现在，并标记 `handoff`。首路回复还不完整（`rxReplyMore`）时，代码会另起 goroutine 继续读。即使首路已经收到真实 EOF 或其他终止错误，也照样续读。Snell 连接池的流在逻辑 EOF（零长度块）时标记 `peerClosed`，关闭后就回到池里。如果此时期限包装器（common/net/deadline）还有一次底层读在等待，这次读会吃掉下一个会话的回复。
+- 修改：只有满足以下全部条件时才续读：本次交接设了期限、错误是超时、当前时间还在见证结束时间（witEnd）之前。也就是说，读是被交接自己的临时期限打断的。EOF 和其他错误都是最终结果，直接按见证结束处理并关闭连接。这样，物理连接在读结束之前不会被关闭，也就不会被复用。
+- 测试：TestRXRelayNoReadAfterEOF（内存管道），TestRXRelaySnellNoReadAfterEOF（真实的 `snell.Pool`、`PoolConn` 和期限包装器）。在旧代码上两个都失败，已验证。
+
+### 2. 冷却代次（12ed1561）
+
+- `coolGen`（atomic）在广泛冷却开始时递增（`coolStartLocked`）。递增时：
+  - 所有处于 suspect 的成员（排队、正在验证、等待确认）都不再 suspect；
+  - 确认取消，`ms.confirm = nil`，统一的确认定时器重新对准；
+  - 不是 Degraded 的成员，本段证据结束。
+- 验证任务在入队时记下代次。工作者和 `verify` 在提交前比对，代次变了就作废，打 debug 日志 `verification void, a widespread cooldown started meanwhile`。冷却开始的 info 日志写明清掉了几个："… N pending verification(s) or confirm(s) dropped)"。
+- 内层归责：`settle` 在检查冷却的同时读出代次。改为调用 `chargeIf(…, valid)`，`valid` 只读 atomic。url-test 在自己的锁里、写入之前调用它，代次变了就不归责。锁序不变：`rxFb.mu` 内不调用 `charge`，url-test 的锁内也不取 `rxFb.mu`。
+- 行为变化：TestRXWidespreadCooldown 里，冷却开始时正在进行的另一个验证，以前会照常给出结论，现在作废。测试已按新行为更新。
+
+### 3. 确认时尝试其他对照（12ed1561）
+
+- `rxConfirm` 保存验证时冻结的后位对照列表。确认时先新测原对照。原对照不通过时，用 `findControl` 依次试其余对照（排除原对照）。
+- 提交前核对实际通过的那个对照：仍是成员、仍在原路径上（`stillOn`），并且不是 Degraded，也没有在被验证或等待确认。
+- 日志写实际用到的对照。
+
+### 4. 确认门按成员自己的样本时间（12ed1561）
+
+- `verify` 在成员自己的路径测完时记下 `sampleAt`，之后才测对照（对照串行，可能要十几秒）。确认门和 `lastBad` 都用 `sampleAt`。
+- 判定规则：
+  - `sampleAt` 已经过了 `badSince + 10 s`：直接降级。
+  - 否则在 `max(到期时间, 现在)` 确认。失败样本比门槛还旧时（对照测完已经过了门槛），立即重测。
+- `runConfirm` 也用重测时成员自己的样本时间。
+- 可信的通过结束证据段：成员的常规测速通过（不超过 2×good-delay、非零）且样本是新的时，在 observe 里把 `epEnd` 设为样本时间。之前的线索记录不会再把新的一段往前算。只有在成员没有被验证、没有等待确认、不是 Degraded 时才这样做。
+- 晚于组时钟的样本不结束证据段。生产中不会出现，但测试混用了真实的样本时间和虚拟时钟。
+
+### 5. 重载窗口（a614905c）
+
+- 采用第一种方案：`UpdateProxies` 在 configMux 写锁内先让旧组退役并完成交接，再发布新映射。没有任何读者能看到一个还没拿到状态的新组。
+- 锁序：rx 代码不取 tunnel 的锁（outboundgroup 不导入 tunnel）。`RXRetire` 和 `RXHandOver` 都不阻塞，只取旧组锁、新组锁和 url-test 锁，所以放在 configMux 内是安全的。
+- 合并式接收（本地已有条目时合并）没有实现。发布之前新组没有读者，这种情况不会再发生。
+- 测试：TestRXHandOverBeforePublish 在交接回调里查看 `Proxies()`，新映射此时不可见。把顺序改回旧代码后该测试失败，已验证。
+
+### 6. 晚加载成员的按目标回避（a614905c）
+
+- 交接来的回避按成员名放进 `parked`，不再直接进活动表。observe 按当前成员名修剪的是活动表，`parked` 不受影响。
+- `avoidedLocked` 也查 `parked`，所以尚未出现的成员一样算被回避。成员第一次出现时（`adoptLocked`）合并进活动表，沿用原时间（TTL）和容量上限（`markAvoidLocked`）。
+- `unavoidLocked` 同时收回 `parked` 里的条目。再次重载时，`snapshot` 把 `parked` 一并传下去。
+- 测试：TestRXCarryAvoidanceLateMember，覆盖晚加载、observe 修剪、再次重载传递、过期清扫。
+
+### 7. 冷却检查冷测"只因常规测速失败"的后位成员（620cfb19）
+
+- `controls` 另外返回只因上次常规测速失败而 suspect 的后位成员（不在验证中，也没有等待确认）。冷却检查在合格对照之后冷测它们，检查本身仍是每 `checkEvery` 最多一次。
+- 通过时：冷却结束，该成员从 Unknown 变为 Good，于是能作为随后那次验证的对照。
+- 提交时做身份复核：被线索的成员或通过的成员已被 provider 替换时，结果作废。这就是"provider 在检查期间替换成员"那一项中便宜的部分。
+- 行为变化：TestRXWidespreadCooldown 的"后位也 suspect"一例，原来是"检查没人可测"，现在冷测 m2、m3（都失败），冷却继续，下一次检查在 `checkEvery` 之后。
+
+### 8. 每组一个确认定时器（12ed1561）
+
+- `armConfirmLocked` 让一个可停止的定时器对准最早的待确认时刻。用 token 防止一个已触发、但还没拿到锁的旧回调清掉新定时器。退役时在同一把锁下停止它，确认、冷却开始、`confirmDue` 之后都会重新对准。
+- `after` 改为返回 stop 函数。
+- TestRXCarryReleasesOldGroup 改为打开确认门，并在退役时留一个待确认（真实 10 s 定时器）。不停止定时器时该测试失败，已验证。
+
+### 9. 清扫（a614905c）
+
+observe 调用 `sweepCarriedLocked`：超过 `rxCarryMaxAge` 的未接收成员、超过 TTL 的 `parked` 回避都会清掉，不再只靠回归调度器。
+
+### 推迟
+
+- 最后一条见证结束时，可能丢掉预算到期的线索（评审"[重要]"第二项）：没有修。需要让认领线索时同时持有组引用，或给回调独立的引用计数。窗口很小，后果是某个目标少一条线索，不是错判。
+- provider 在冷却检查期间替换成员：只做了提交时的身份复核（见第 7 项），没有引入检查代次。
+- provider 完整加载后清除确定已删除的名字：没有做。过期清扫兜底。
+- `recover-interval` 小于 10 s 时，半个 tick 的容差（§13）可能让两轮相隔约 5 s（评审观察）。没有改。
+
+### 结果
+
+- `go vet` 通过；`go test -race -count=1 ./adapter/... ./tunnel/... ./constant/... ./component/dialer/...` 全部通过。
+- 12-10 回放和 blip 场景与 §13 相同：
+  - 回放：0/301 失败，切换时间 20:48:10、20:51:05、20:57:00、21:00:00。
+  - A 8 s：每次抖动离开 A 9 s，0 次降级。
+  - A+B 8 s：9 s（在 C）。
+  - A 20 s：41 s，抖动结束后 22 s 回来。
+  - A+B 20 s：40–41 s（在 C），22 s。
+  - flap：退避升到 1 级。
+- 变异检查（副本里撤回一处）：
+
+| 撤回 | 失败的测试 |
+|---|---|
+| 交接仍对 EOF 续读 | RelayNoReadAfterEOF、RelaySnellNoReadAfterEOF |
+| 冷却开始不清 suspect / 确认 | ConfirmDroppedByCooldown、WidespreadCooldown |
+| verify 不比对冷却代次 | VerifyDroppedByCooldown、WidespreadCooldown |
+| `chargeIf` 不检查 valid | ChargeVoidAfterCooldown |
+| 确认不试其他对照 | ConfirmOtherControl |
+| 不核对对照在提交时仍可用 | ConfirmOtherControl |
+| 确认门不用自己的样本时间 | GateOnOwnSample 及全部确认门、blip 测试 |
+| 常规测速通过不结束证据段 | PassEndsEpisode |
+| 退役不停定时器 | CarryReleasesOldGroup |
+| 先发布再交接 | HandOverBeforePublish |
+| 冷却检查不测 stale 后位 | CooldownCheckStaleLater、WidespreadCooldown |
+| 通过后不把它标为 Good | CooldownCheckStaleLater、WidespreadCooldown |
+
+工作者对任务代次的检查撤回后没有测试失败：同一代次在 `verify` 里还会再比对一次，那一处由 VerifyDroppedByCooldown 覆盖。
+
+### 未验证
+
+- 实验室未跑（由协调方负责）。真实 Snell 服务端加完整接力时，第 1 项缺陷的发生频率只按评审的辅助复现推断。
+- 冷测"只因常规测速失败"的后位成员会多一些探测：每次检查最多每个后位一个冷探测，检查本身最多每 10 s 一次。
+- configMux 写锁内的退役和交接时长与成员数成正比（复制值），没有在大配置上测过。

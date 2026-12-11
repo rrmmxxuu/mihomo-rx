@@ -67,6 +67,9 @@ type rxMemberCarry struct {
 	recoveredAt time.Time
 	level       int
 	hold        time.Duration
+	badSince    time.Time
+	lastBad     time.Time
+	lastHold    time.Duration
 	regLeaf     string // the node of the streak
 	regPasses   int
 	regDelays   []uint16
@@ -114,6 +117,12 @@ func (s *rxFb) snapshot() *rxCarry {
 			recoveredAt: m.recoveredAt,
 			level:       m.level,
 			hold:        m.hold,
+			badSince:    m.badSince,
+			lastBad:     m.lastBad,
+			lastHold:    m.lastHold,
+		}
+		if m.state != rxDegraded || s.fixedHold { // a confirm in flight is not carried: nor is its episode
+			mc.badSince, mc.lastBad = time.Time{}, time.Time{}
 		}
 		if m.state == rxDegraded && m.regPasses > 0 {
 			switch {
@@ -187,7 +196,9 @@ func (s *rxFb) adopt(c *rxCarry) {
 			s.inherited = map[string]rxMemberCarry{}
 		}
 		s.inherited[name] = mc
-		if note := mc.note(now, s.recoverChecks); note != "" {
+		probe := rxMember{level: mc.level, hold: mc.hold, badSince: mc.badSince, lastBad: mc.lastBad}
+		checks, _ := s.roundsLocked(&probe)
+		if note := mc.note(now, s.holdLocked(&probe), checks); note != "" {
 			notes = append(notes, name+" "+note)
 		}
 	}
@@ -221,10 +232,10 @@ func (s *rxFb) adopt(c *rxCarry) {
 }
 
 // note describes a carried member state worth a log line ("" for a plain Good).
-func (mc rxMemberCarry) note(now time.Time, checks int) string {
+func (mc rxMemberCarry) note(now time.Time, hold time.Duration, checks int) string {
 	var parts []string
 	if mc.state == rxDegraded {
-		if left := mc.degradedAt.Add(mc.hold).Sub(now); left > 0 {
+		if left := mc.degradedAt.Add(hold).Sub(now); left > 0 {
 			parts = append(parts, fmt.Sprintf("degraded (back in %ds at the earliest)", rxCeilSeconds(left)))
 		} else {
 			parts = append(parts, "degraded (hold over)")
@@ -261,6 +272,9 @@ func (s *rxFb) adoptLocked(p C.Proxy) *rxMember {
 		recoveredAt: mc.recoveredAt,
 		level:       mc.level,
 		hold:        mc.hold,
+		badSince:    mc.badSince,
+		lastBad:     mc.lastBad,
+		lastHold:    mc.lastHold,
 		regLeaf:     mc.regLeaf,
 		regPasses:   mc.regPasses,
 		regDelays:   mc.regDelays,

@@ -175,6 +175,9 @@ func (s *rxFb) observe(proxies []C.Proxy) {
 	if coolOver {
 		s.logCoolOver()
 	}
+	if degrade {
+		s.confirmDue()
+	}
 	for _, u := range gone {
 		u.rxUnlisten(s)
 	}
@@ -337,6 +340,7 @@ func (s *rxFb) cue(m C.Proxy, why string, rescuer C.Proxy) {
 			log.Debugln("[SmartLite] %s: %s %s: regression count reset", s.f.Name(), m.Name(), why)
 		}
 		ms.regPasses, ms.regDelays = 0, nil
+		ms.lastBad = now
 		s.mu.Unlock()
 		return
 	}
@@ -381,6 +385,15 @@ func (s *rxFb) cue(m C.Proxy, why string, rescuer C.Proxy) {
 func (s *rxFb) enqueueLocked(ms *rxMember, m C.Proxy, why string, rescuer C.Proxy) bool {
 	ms.verifying = true // suspect from now on, also while it waits in the queue
 	ms.verifyID++
+	// the episode's first evidence: this cue, or a member proof of it before (one after
+	// the end of the last episode)
+	ms.badSince = s.now()
+	for _, p := range ms.proofs {
+		if p.at.After(ms.epEnd) && p.at.Before(ms.badSince) {
+			ms.badSince = p.at
+			break
+		}
+	}
 	s.vqueue = append(s.vqueue, rxVerifyJob{m: m, id: ms.verifyID, gen: s.gen, why: why, rescuer: rescuer})
 	start := s.vrunning < rxVerifyParallel
 	if start {
@@ -703,7 +716,8 @@ func (s *rxFb) verify(m C.Proxy, id, gen uint64, why string, rescuer C.Proxy) {
 	}
 	ms.verifying = false
 	if s.gen != gen || s.retired || s.ctx.Err() != nil || !decidable || !confirmed || control == nil {
-		ms.refutedAt = now
+		ms.refutedAt, ms.epEnd = now, now
+		ms.badSince, ms.lastBad = time.Time{}, time.Time{}
 		if decidable && bad < len(paths) && s.gen == gen && ms.state == rxUnknown {
 			ms.state = rxGood
 		}
@@ -744,27 +758,226 @@ func (s *rxFb) verify(m C.Proxy, id, gen uint64, why string, rescuer C.Proxy) {
 		}
 		return
 	}
+	parts := make([]string, len(results))
+	for i, r := range results {
+		parts[i] = r.String()
+	}
+	detail := fmt.Sprintf("verified: %d/%d failed [%s], control %s %s", bad, len(paths), strings.Join(parts, ", "), control.p.Name(), controlRes)
+	if ms.badSince.IsZero() {
+		ms.badSince = now
+	}
+	ms.lastBad = now
+	if due := ms.badSince.Add(s.degradeConfirm); s.degradeConfirm > 0 && now.Before(due) {
+		// the gate: degraded only if still bad at due; suspect until then, so new
+		// connections start after it (the relay protects every connection anyway)
+		ms.verifying = true
+		ms.confirm = &rxConfirm{id: id, gen: gen, why: why, paths: paths, control: *control, at: due, detail: detail}
+		s.mu.Unlock()
+		log.Infoln("[SmartLite] %s: %s %s, %s: degraded if still failing in %ds",
+			s.f.Name(), m.Name(), why, detail, rxCeilSeconds(due.Sub(now)))
+		s.after(due.Sub(now), s.confirmDue)
+		return
+	}
+	s.degradeNowLocked(m, ms, why, detail, now)
+}
+
+// degradeNowLocked degrades ms (s.mu held; it unlocks) and tells its waiting connections.
+func (s *rxFb) degradeNowLocked(m C.Proxy, ms *rxMember, why, detail string, now time.Time) {
 	s.degradeLocked(ms, now)
 	waiting := make([]*rxAttempt, 0, len(s.waiting[m.Name()]))
 	for a := range s.waiting[m.Name()] {
 		waiting = append(waiting, a)
 	}
 	startSched := s.needSchedulerLocked()
-	hold := ms.hold
+	hold := s.holdLocked(ms)
+	level := ms.level
 	s.mu.Unlock()
 
 	for _, a := range waiting {
 		a.provenBad()
 	}
-	parts := make([]string, len(results))
-	for i, r := range results {
-		parts[i] = r.String()
+	backoff := ""
+	if level > 0 {
+		backoff = fmt.Sprintf(", backoff %d", level)
+	} else if !s.fixedHold {
+		backoff = fmt.Sprintf(" (hold twice its bad time, %d-%ds)", int(rxMinHold.Seconds()), int(s.recoverHold.Seconds()))
 	}
-	log.Infoln("[SmartLite] %s: %s degraded (%s, verified: %d/%d failed [%s], control %s %s), back in %ds at the earliest",
-		s.f.Name(), m.Name(), why, bad, len(paths), strings.Join(parts, ", "), control.p.Name(), controlRes, int(hold.Seconds()))
+	log.Infoln("[SmartLite] %s: %s degraded (%s, %s), back in %ds at the earliest%s",
+		s.f.Name(), m.Name(), why, detail, int(hold.Seconds()), backoff)
 	if startSched {
 		go s.schedule()
 	}
+}
+
+// rxConfirm is a degrade waiting for its confirm: the paths and the control of the
+// verification that found the member bad, measured again at.
+type rxConfirm struct {
+	id, gen uint64
+	why     string
+	paths   []rxPath
+	control rxControl
+	at      time.Time
+	detail  string
+	running bool
+}
+
+// confirmDue starts the confirms that are due (from a timer, and from the group's own
+// clock: every observe and regression round).
+func (s *rxFb) confirmDue() {
+	now := s.now()
+	type job struct {
+		p  C.Proxy
+		ms *rxMember
+		c  *rxConfirm
+	}
+	var jobs []job
+	s.mu.Lock()
+	if s.retired {
+		s.mu.Unlock()
+		return
+	}
+	for _, ms := range s.members {
+		if c := ms.confirm; c != nil && !c.running && !now.Before(c.at) {
+			c.running = true
+			s.wg.Add(1)
+			jobs = append(jobs, job{ms.p, ms, c})
+		}
+	}
+	s.mu.Unlock()
+	for _, j := range jobs {
+		go s.runConfirm(j.p, j.ms, j.c)
+	}
+}
+
+// runConfirm measures a member found bad again, on the same paths, and the control:
+// still bad with the control passing degrades it; a path passing again was a transient.
+func (s *rxFb) runConfirm(m C.Proxy, ms *rxMember, c *rxConfirm) {
+	defer s.wg.Done()
+	if s.verifyDone != nil {
+		defer s.verifyDone()
+	}
+	limit := 2 * s.goodDelay
+	results := make([]rxMeasured, len(c.paths))
+	var wg sync.WaitGroup
+	for i, p := range c.paths {
+		i, p := i, p
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d, err := s.measure(p.leaf)
+			results[i] = rxMeasured{path: p, delay: d, err: err}
+		}()
+	}
+	wg.Wait()
+	bad := 0
+	parts := make([]string, len(results))
+	for i, r := range results {
+		if !r.within(limit) {
+			bad++
+		}
+		parts[i] = r.String()
+	}
+	var ctl rxMeasured
+	ctlOK := false
+	if bad == len(c.paths) && s.ctx.Err() == nil {
+		d, err := s.measure(c.control.path.leaf)
+		ctl = rxMeasured{path: c.control.path, delay: d, err: err}
+		ctlOK = ctl.within(limit) && s.stillOn(c.control.p, c.control.path, true)
+	}
+	decidable := rxIsMember(m, s.f.GetProxies(false))
+	for _, p := range c.paths {
+		decidable = decidable && s.stillOn(m, p, false)
+	}
+
+	now := s.now()
+	s.mu.Lock()
+	if s.peekLocked(m) != ms || ms.confirm != c {
+		s.mu.Unlock()
+		return
+	}
+	ms.confirm = nil
+	ms.verifying = false
+	if s.gen != c.gen || s.retired || s.ctx.Err() != nil {
+		ms.epEnd, ms.badSince, ms.lastBad = now, time.Time{}, time.Time{}
+		s.mu.Unlock()
+		return
+	}
+	first := ms.badSince
+	switch {
+	case decidable && bad == len(c.paths) && ctlOK:
+		ms.lastBad = now
+		detail := fmt.Sprintf("%s; still failing %ds after the first evidence [%s], control %s %s",
+			c.detail, int(now.Sub(first).Seconds()), strings.Join(parts, ", "), c.control.p.Name(), ctl)
+		s.degradeNowLocked(m, ms, c.why, detail, now)
+		return
+	case decidable && bad < len(c.paths):
+		// bad, but not for long: no re-verification quiet (a flapping member is cued
+		// again by its next evidence); its proofs and per-target avoidances belonged to
+		// this blip
+		unavoided := s.unavoidLocked(m.Name(), first)
+		ms.epEnd, ms.proofs = now, nil
+		ms.badSince, ms.lastBad = time.Time{}, time.Time{}
+		if ms.state == rxUnknown {
+			ms.state = rxGood
+		}
+		s.mu.Unlock()
+		log.Infoln("[SmartLite] %s: %s transient, not degraded (%s; passing again %ds after the first evidence [%s]; %d per-target avoidance(s) taken back)",
+			s.f.Name(), m.Name(), c.why, int(now.Sub(first).Seconds()), strings.Join(parts, ", "), unavoided)
+	default:
+		ms.refutedAt, ms.epEnd = now, now
+		ms.badSince, ms.lastBad = time.Time{}, time.Time{}
+		s.mu.Unlock()
+		log.Debugln("[SmartLite] %s: %s %s, confirm undecidable or no control passed (%s): not degraded",
+			s.f.Name(), m.Name(), c.why, strings.Join(parts, ", "))
+	}
+}
+
+// holdLocked is the earliest return after the degrade: at backoff level 0 twice the
+// bad time (rxMinHold to recover-hold), else the backoff's hold.
+func (s *rxFb) holdLocked(ms *rxMember) time.Duration {
+	if s.fixedHold {
+		return ms.hold
+	}
+	return rxEffectiveHold(ms.level, ms.hold, ms.badSince, ms.lastBad, s.recoverHold)
+}
+
+func rxEffectiveHold(level int, hold time.Duration, badSince, lastBad time.Time, recoverHold time.Duration) time.Duration {
+	if level > 0 || badSince.IsZero() {
+		return hold
+	}
+	h := 2 * lastBad.Sub(badSince)
+	if h < rxMinHold {
+		h = rxMinHold
+	}
+	if h > recoverHold {
+		h = recoverHold
+	}
+	return h
+}
+
+// roundsLocked is how many passing rounds a degraded member needs, and how often it is
+// measured: a short outage (< rxShortOutage, no backoff) rxShortChecks at most
+// rxShortInterval apart, else recover-checks at recover-interval.
+func (s *rxFb) roundsLocked(ms *rxMember) (int, time.Duration) {
+	if s.fixedHold || ms.level > 0 || ms.badSince.IsZero() || ms.lastBad.Sub(ms.badSince) >= rxShortOutage {
+		return s.recoverChecks, s.recoverInterval
+	}
+	checks, every := rxShortChecks, rxShortInterval
+	if s.recoverChecks < checks {
+		checks = s.recoverChecks
+	}
+	if s.recoverInterval < every {
+		every = s.recoverInterval
+	}
+	return checks, every
+}
+
+// regressTick is the scheduler's tick: members are measured at their own interval.
+func (s *rxFb) regressTick() time.Duration {
+	if s.fixedHold || s.recoverInterval < rxRegressTick {
+		return s.recoverInterval
+	}
+	return rxRegressTick
 }
 
 // rxControl is a later member and the path it was on when a verification began.
@@ -896,17 +1109,22 @@ func (s *rxFb) controlStore(p rxPath, r rxMeasured) {
 // degradeLocked sets ms Degraded and its hold: recover-hold, 2.5x when it degrades again
 // within 10 minutes of returning, 5x after that; reset after 30 minutes back.
 func (s *rxFb) degradeLocked(ms *rxMember, now time.Time) {
+	window := s.backoffWindow // degraded again this soon after its return: it backs off
+	if !s.fixedHold && ms.lastHold > 0 && 2*ms.lastHold < window {
+		window = 2 * ms.lastHold
+	}
 	switch {
 	case ms.recoveredAt.IsZero() || now.Sub(ms.recoveredAt) >= s.backoffResetTime:
 		ms.level = 0
-	case now.Sub(ms.recoveredAt) <= s.backoffWindow:
+	case now.Sub(ms.recoveredAt) <= window:
 		if ms.level < 2 {
 			ms.level++
 		}
 	}
-	ms.hold = s.recoverHold * []time.Duration{2, 5, 10}[ms.level] / 2
+	ms.hold = s.recoverHold * []time.Duration{2, 5, 10}[ms.level] / 2 // level 0: the cap (holdLocked)
 	ms.state = rxDegraded
 	ms.degradedAt = now
+	ms.lastRound = time.Time{}
 	ms.reg, ms.regPasses, ms.regDelays, ms.regLeaf = rxRegKey{}, 0, nil, ""
 }
 
@@ -925,7 +1143,7 @@ func (s *rxFb) needSchedulerLocked() bool {
 // schedule runs regression rounds while a member is degraded.
 func (s *rxFb) schedule() {
 	defer s.wg.Done()
-	tick, stop := s.newTicker(s.recoverInterval)
+	tick, stop := s.newTicker(s.regressTick())
 	defer stop()
 	for {
 		select {
@@ -960,7 +1178,9 @@ func (s *rxFb) anyDegradedLocked() bool {
 // regressRound measures every degraded member once; it reports whether any member is
 // still degraded.
 func (s *rxFb) regressRound() bool {
+	s.confirmDue()
 	proxies := s.f.GetProxies(false)
+	now := s.now()
 	s.mu.Lock()
 	if s.retired {
 		s.mu.Unlock()
@@ -975,6 +1195,10 @@ func (s *rxFb) regressRound() bool {
 	for _, p := range proxies {
 		current[p.Name()] = struct{}{}
 		if m := s.peekLocked(p); m != nil && m.state == rxDegraded {
+			if _, every := s.roundsLocked(m); !m.lastRound.IsZero() && now.Sub(m.lastRound) < every-s.regressTick()/2 {
+				continue // measured at its own interval
+			}
+			m.lastRound = now
 			degraded = append(degraded, p)
 		}
 	}
@@ -1046,6 +1270,7 @@ func (s *rxFb) regressResult(p C.Proxy, path rxPath, r rxMeasured, gen uint64, p
 	}
 	if !r.within(s.goodDelay) {
 		ms.regPasses, ms.regDelays = 0, nil
+		ms.lastBad = now
 		s.mu.Unlock()
 		return
 	}
@@ -1054,7 +1279,7 @@ func (s *rxFb) regressResult(p C.Proxy, path rxPath, r rxMeasured, gen uint64, p
 	if len(ms.regDelays) > s.recoverChecks {
 		ms.regDelays = ms.regDelays[len(ms.regDelays)-s.recoverChecks:]
 	}
-	if ms.regPasses < s.recoverChecks || now.Sub(ms.degradedAt) < ms.hold {
+	if checks, _ := s.roundsLocked(ms); ms.regPasses < checks || now.Sub(ms.degradedAt) < s.holdLocked(ms) {
 		s.mu.Unlock()
 		return
 	}
@@ -1082,6 +1307,14 @@ func (s *rxFb) regressResult(p C.Proxy, path rxPath, r rxMeasured, gen uint64, p
 			s.f.Name(), p.Name(), rounds, path.leaf.Name())
 		return
 	}
+	hold, bad := s.holdLocked(ms), ms.lastBad.Sub(ms.badSince)
+	unavoided := 0
+	if !s.fixedHold && !ms.badSince.IsZero() {
+		// the episode's per-target avoidances were the outage of the whole member
+		unavoided = s.unavoidLocked(p.Name(), ms.badSince)
+	}
+	ms.lastHold = hold
+	ms.epEnd, ms.badSince, ms.lastBad = now, time.Time{}, time.Time{}
 	ms.state = rxGood
 	ms.recoveredAt = now
 	ms.reg, ms.regPasses, ms.regDelays = rxRegKey{}, 0, nil
@@ -1095,6 +1328,13 @@ func (s *rxFb) regressResult(p C.Proxy, path rxPath, r rxMeasured, gen uint64, p
 	tail := ", eligible again"
 	if from != "" && from != p.Name() && rxBefore(proxies, p.Name(), from) {
 		tail = ", back from " + from
+	}
+	if !s.fixedHold && bad >= 0 {
+		tail += fmt.Sprintf(" (bad %ds, hold %ds", int(bad.Seconds()), int(hold.Seconds()))
+		if unavoided > 0 {
+			tail += fmt.Sprintf(", %d per-target avoidance(s) taken back", unavoided)
+		}
+		tail += ")"
 	}
 	log.Infoln("[SmartLite] %s: %s recovered (%d rounds, %s ms on %s)%s",
 		s.f.Name(), p.Name(), rounds, strings.Join(parts, "/"), path.leaf.Name(), tail)

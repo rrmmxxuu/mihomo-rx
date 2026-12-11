@@ -29,6 +29,7 @@ func TestRXCarryReleasesOldGroup(t *testing.T) {
 		s := f.rx.st
 		done := make(chan struct{}, 4)
 		s.timing, s.noScheduler, s.now, s.probe = rxFast, true, r.clk.Now, r.pr.probe
+		s.degradeConfirm, s.fixedHold = 0, true // degraded at the verification (as newRXDeg)
 		s.verifyDone = func() { done <- struct{}{} }
 		r.pr.set("甲骨文", 0, "低倍率", 300)
 		s.cue(f.GetProxies(false)[0], "test cue", nil)

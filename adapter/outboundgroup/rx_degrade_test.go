@@ -128,6 +128,10 @@ func newRXDeg(t *testing.T, opt FallbackOption, members ...C.Proxy) *rxDegEnv {
 	s.now = e.clk.Now
 	s.probe = e.pr.probe
 	s.verifyDone = func() { e.done <- struct{}{} }
+	// the verification mechanics as before §13: no confirm gate, a fixed hold; e.gate()
+	// turns the production behaviour on (its confirms run on the virtual clock)
+	s.degradeConfirm, s.fixedHold = 0, true
+	s.after = func(time.Duration, func()) {}
 	t.Cleanup(func() {
 		f.RXRetire()
 		s.wg.Wait()
@@ -139,6 +143,34 @@ func newRXDeg(t *testing.T, opt FallbackOption, members ...C.Proxy) *rxDegEnv {
 func (e *rxDegEnv) cue(m, rescuer C.Proxy) {
 	e.t.Helper()
 	e.s.cue(m, "test cue", rescuer)
+	e.waitVerify()
+}
+
+// gate turns on the production degrade (§13): the confirm gate, the hold proportional
+// to the bad time, the short-outage rounds.
+func (e *rxDegEnv) gate() *rxDegEnv {
+	e.s.mu.Lock()
+	e.s.degradeConfirm, e.s.fixedHold = rxDegradeConfirm, false
+	e.s.mu.Unlock()
+	return e
+}
+
+// confirm advances the clock to the pending confirm and waits for it.
+func (e *rxDegEnv) confirm() {
+	e.t.Helper()
+	var at time.Time
+	e.s.mu.Lock()
+	for _, m := range e.s.members {
+		if m.confirm != nil && (at.IsZero() || m.confirm.at.Before(at)) {
+			at = m.confirm.at
+		}
+	}
+	e.s.mu.Unlock()
+	require.False(e.t, at.IsZero(), "no confirm pending")
+	if d := at.Sub(e.clk.Now()); d > 0 {
+		e.clk.Add(d)
+	}
+	e.s.confirmDue()
 	e.waitVerify()
 }
 

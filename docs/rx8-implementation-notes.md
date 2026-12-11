@@ -641,3 +641,96 @@ rx url-test 的状态（选中的节点、score window、按节点的 suspect/re
 - 真实的 `PUT /configs` 与远程 proxy-provider 的加载顺序只按代码推断（`UpdateProxies` 在 `loadProvider` 之前）；实验室复测由协调方负责。
 - 系统时钟在重载前后跳变时，绝对时间可能让 hold 变长或变短；期限规则只防止很旧的状态。
 - 一个组带多个 provider、只有部分加载时，接收按名字逐个进行，没有问题；但被删除成员的条目要到 40 分钟期限才清掉（每条几十字节）。
+
+## 13. 降级前的持续性确认，按坏的时长定 hold（rx8-widespread）
+
+### 证据
+
+实验室 rx8c（f92dcf91），blip-a-8s（A 路径黑洞 8 s，共 4 次，间隔 150 s）：新失败 1（上游 85），但 CDN 在 低倍率 上多待了 492 s（1.5 GB），上游只多 4 s。rx.log：每次 8 s 的抖动约 5 s 内被验证并降级；返回要等 120 s hold 加 5×15 s 回归，约 134 s；下一次抖动在返回后 8 s 到来，退避升到 1 级（300 s）。blip-ab-8s/20s：组在 优化 上待 126/250 s（上游 52/116 s）。
+
+问题有两点：一是验证只看一个时刻，8 s 的抖动和长时间故障得到同样的处罚；二是 hold、回归轮数和退避窗口都是固定的，和故障实际持续多久无关。
+
+### 修改 1：确认门（rx_degrade.go `verify`/`confirmDue`/`runConfirm`）
+
+- 验证判定成员坏（所有路径失败，后面有成员作对照通过）时不立即降级，而是安排一次确认，时间是"本次坏的第一个证据" + `rxDegradeConfirm` = 10 s。日志：`fb: A failed for 2 targets, verified: 1/1 failed [failed], control B 150 ms: degraded if still failing in 9s`。
+- 第一个证据 `badSince`：入队验证的那条线索，或之前一分钟内的成员证据（memberCue 的记录），只取上一段结束（`epEnd`：否证、确认清除、返回）之后的。
+- 确认窗口内：成员保持 suspect（`verifying`），新连接从下一个成员开始（与"being verified"相同）；接力照常保护每条连接。确认对同样的路径重新测一次，路径仍全部失败时再测一次对照。
+  - 仍失败且对照通过：降级（`degraded (...; still failing 10s after the first evidence [...], control ...)`）。
+  - 有路径通过：不降级、不计退避，组立即回到正常选路。日志：`fb: A transient, not degraded (...; passing again 10s after the first evidence [150 ms]; 2 per-target avoidance(s) taken back)`。这一段的成员证据清空，从 `badSince` 起的按目标回避收回（这些回避是整个成员断开造成的，不是目标本身的问题）。不设否证静默期，抖动的成员下次有证据时会再次被验证。
+  - 仍失败但没有对照通过，或成员、路径已变化：不降级（debug 日志）。
+- 直接通过（hard bypass）：验证结束时第一个证据已经超过 10 s（证据持续出现），立即降级，不再另等 10 s。已经观察到的时间不重复计算。
+- 触发：生产环境用 `time.AfterFunc` 定时；另外每次 observe（每秒最多一次，连接触发）和每次回归轮也会检查到期的确认。测试里由虚拟时钟驱动（`e.confirm()`）。
+- 退役的组不再运行确认；确认不延续到新配置（与在途的验证一样作废）。
+
+### 修改 2：hold 和回归轮数按坏的时长（`holdLocked`/`roundsLocked`）
+
+- 坏的时长 = `lastBad − badSince`。`lastBad` 是最后一次失败的观察：验证、确认、失败的回归轮，以及降级期间到来的线索。回归轮开始通过后，它不再增加。
+- 0 级退避：hold = clamp(2 × 坏的时长, `rxMinHold` = 20 s, recover-hold)，从降级时刻算起，随坏的时长增加而动态变长。降级日志写 `back in 20s at the earliest (hold twice its bad time, 20-120s)`。
+- 坏的时长 < `rxShortOutage` = 60 s（且退避为 0 级）：需要 `rxShortChecks` = 3 轮（不超过 recover-checks），间隔 min(recover-interval, `rxShortInterval` = 10 s)。≥ 60 s：仍按 recover-checks 和 recover-interval（默认 5 轮、15 s）。
+- 调度器的 tick 改为 `rxRegressTick` = 5 s（recover-interval 更小时取后者）。每个成员按自己的间隔测量（`lastRound`），轮次之间留半个 tick 的容差。
+- 1、2 级退避仍是 300/600 s，5 轮、15 s。
+- 返回日志：`A recovered (3 rounds, ...), back from B (bad 12s, hold 24s, 2 per-target avoidance(s) taken back)`。返回时同样收回这一段的按目标回避。
+
+### 修改 3：退避
+
+- 只有已经通过确认门的降级才会调用 `degradeLocked`，抖动（transient）不计入退避。
+- 退避窗口 = min(2 × 上次 hold, `backoffWindow` 10 min)，上次 hold 是 `lastHold`，在返回时记下。150 s 间隔的短抖动（hold 20–40 s）不升级；flap-path-a 那样返回后很快再坏的情况仍升级到 300/600 s。30 min 清零规则不变。
+
+### 延续（rx_carry.go）
+
+- 降级成员带 `badSince`、`lastBad`、`lastHold`；新组用同样的规则计算 hold 和轮数。日志按算出的值写，例如 `back in 20s at the earliest`、`regression 2/3 on X`。
+- 不是降级状态的成员（包括在确认窗口内的）不带这一段的时间：确认随旧组作废，新组遇到证据会重新开始。
+- `lastHold` 跟随成员延续，所以重载后退避窗口仍按 2 × 上次 hold 计算。
+
+### 测试的生产模式与固定模式
+
+`newRXDeg` 默认是 §13 之前的机制（`degradeConfirm` = 0，`fixedHold` = true），这样已有的验证、回归、冷却、延续测试检验的仍是它们原来针对的机制。`e.gate()` 打开生产行为。12-10 回放、所有新测试，以及 TestRXCarryParsedReload（经 `ParseProxyGroup` 用真实默认值），都在生产模式下运行。
+
+### 结果（虚拟时钟，三成员 A/B/C，每秒一条连接经真实接力，回归 tick 5 s，默认选项）
+
+| 场景 | 失败 | 降级 | 每次抖动离开 A | 抖动结束后回到 A | 退避 |
+|---|---|---|---|---|---|
+| A 8 s ×4，间隔 150 s | 0/640 | 0（4 次 transient） | 9 s（在 B） | 2 s | 0 |
+| A+B 8 s ×4 | 0/640 | 0 | 9 s（在 C） | 2–3 s | 0 |
+| A 20 s ×4 | 0/640 | 4 | 39–41 s | 22 s | 0 |
+| A+B 20 s ×4 | 0/640 | A 4，B 4 | 37–41 s（在 C） | 22 s | 0 |
+| flap A（下/上 30–90 s，固定序列） | 0/900 | 2 | — | — | 升到 1 |
+| 12-10 回放 | 0/301 | — | — | — | — |
+
+12-10 回放的切换与之前相同：20:48:10 甲骨文→低倍率、20:51:05 低倍率→优化线路、20:57:00、21:00:00。降级比之前晚约 5 s（证据加 10 s）；组在验证开始时就已离开 甲骨文（suspect），所以 "group off 甲骨文" 仍是 10 s。长故障的返回不变：120 s hold，5 轮。
+
+20 s 抖动时测到的坏的时长是 12 s，而不是实际的约 18 s：降级后的第一轮回归在 10 s 后才到，那时 A 已恢复。所以 hold 是 24 s。这个低估最多是一个回归间隔。
+
+### 测试（rx_confirm_test.go、rx_blip_test.go）
+
+- TestRXConfirmTransient：确认窗口内 suspect，新连接从 m2 开始；确认时通过，变为 Good，立即回到 m1，回避收回，只重测原叶子（通过时不测对照）。
+- TestRXConfirmStillFailing：重测两个叶子和对照，降级，hold 20 s。
+- TestRXConfirmBypass：第一个证据已有 10 s，验证时直接降级；上一段（transient）的证据不算进新的一段。
+- TestRXConfirmAfterReturn：返回后 60 s 内再坏，旧证据（仍在 60 s 窗口内）不会让新的一段跳过确认。
+- TestRXConfirmControlFails（负向）：确认时对照也失败，不降级。
+- TestRXConfirmNotEarly（负向）：确认到期前的 confirmDue 和回归轮不测量；退役的组不再测量。
+- TestRXHoldProportional：坏 10 s → hold 20 s、3 轮、10 s；坏 30 s → hold 60 s，第 3 轮通过时 hold 未到，要等下一轮；长故障 → 120 s、5 轮、15 s；按自身间隔测量。
+- TestRXBackoffTwiceLastHold：上次 hold 20 s，返回 41 s 后再坏是 0 级；中间的 transient 不计；返回 25 s 后确认的再坏是 1 级（300 s，5 轮）。
+- TestRXBlipA8s / AB8s / A20s / AB20s / FlapPathA：上表的场景。
+- 已有测试：TestRXOutageReplay20261210 改为生产模式；TestRXCarryParsedReload 改为生产模式（先确认再降级，延续日志为 "back in 20s"）。其余不变。
+- 稳定性：新测试与回放 -race -count=10 通过。
+- 变异检查（副本里撤回一处）：
+
+| 撤回 | 失败的测试 |
+|---|---|
+| 没有确认门 | BlipA8s、BlipAB8s、全部 Confirm、HoldProportional、BackoffTwice、CarryParsedReload |
+| 退避窗口仍是 10 min | BlipA20s、BlipAB20s、BackoffTwice |
+| 不用之前的成员证据（不能直接通过） | ConfirmBypass |
+| 不按 `epEnd` 过滤旧证据 | ConfirmAfterReturn |
+| hold 固定为 recover-hold | BlipA20s、BlipAB20s、ConfirmStillFailing、HoldProportional、BackoffTwice、CarryParsedReload |
+| 短故障不减少轮数 | BlipA20s、BlipAB20s、HoldProportional |
+| transient 不收回回避 | ConfirmTransient |
+| 失败的回归轮不更新 `lastBad` | HoldProportional、OutageReplay20261210 |
+
+### 未验证 / 疑点
+
+- 实验室未跑（由协调方负责）。虚拟时钟场景里，"离开 A 的时间" 用组的选择（`f.Now()`）计。按目标回避让个别目标在组选择之外走后面的成员。现在 transient 和返回都会收回这一段的回避，但抖动期间已经建立的连接仍留在 B/C 上，直到连接结束。实验室按字节计，可能比这里多。
+- 按目标回避原来在返回后仍保留 10 min。这次在 transient 和返回时收回从 `badSince` 起的回避。如果某个目标在这个成员上真的被封，返回后它会再走一次接力（多一个 T0），然后重新被回避。
+- 确认窗口内成员一直 suspect。如果另一个成员在这期间被验证且没有对照通过，这个成员会算作 "suspect peer"，可能促成一次广泛冷却判定（与原来"正在验证"的成员相同）。
+- `time.AfterFunc` 的闭包让退役的组最多再保留 10 s（之后 confirmDue 看到 retired 直接返回）。
+- 降级期间才到的线索、失败的回归轮会延长 `lastBad`。回归轮之间（10/15 s）的坏不会被看到，所以坏的时长最多低估一个回归间隔。

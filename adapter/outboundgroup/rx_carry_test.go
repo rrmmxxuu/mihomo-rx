@@ -350,16 +350,20 @@ func TestRXCarryParsedReload(t *testing.T) {
 		e := &rxDegEnv{t: t, f: f, s: s, pr: r.pr, clk: r.clk, done: make(chan struct{}, 8)}
 		s.timing, s.noScheduler, s.now, s.probe = rxFast, true, r.clk.Now, r.pr.probe
 		s.verifyDone = func() { e.done <- struct{}{} }
+		s.after = func(time.Duration, func()) {} // the parsed defaults, confirm on the virtual clock
 		t.Cleanup(func() { f.RXRetire(); s.wg.Wait() })
 		return e
 	}
 	e := r.install(parse())
 	r.pr.set("甲骨文", 0, "低倍率", 300)
 	e.cue(e.f.GetProxies(false)[0], nil)
+	require.NotEqual(t, rxDegraded, e.member(e.f.GetProxies(false)[0]).state, "the confirm gate")
+	e.confirm()
 	require.Equal(t, rxDegraded, e.member(e.f.GetProxies(false)[0]).state)
 	logs := rxCaptureFresh(t)
 	e = r.install(parse())
-	logs.wait(t, "fb: state carried over from the previous config: 甲骨文 degraded (back in 120s at the earliest)")
+	// bad for the 10 s from the cue to the confirm: hold max(2 x 10 s, 20 s)
+	logs.wait(t, "fb: state carried over from the previous config: 甲骨文 degraded (back in 20s at the earliest)")
 	assert.Equal(t, "低倍率", e.f.findAliveProxy(false).Name())
 	assert.Equal(t, "低倍率", e.firstMember())
 	assert.False(t, logs.has("fb: using 甲骨文"))

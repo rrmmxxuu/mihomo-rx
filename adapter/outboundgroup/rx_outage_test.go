@@ -71,7 +71,7 @@ func TestRXOutageReplay20261210(t *testing.T) {
 	_, oracle := rxInner(t, "甲骨文", l1, l2)
 	cheap, opt := node("低倍率", 100), node("优化线路", 100)
 
-	e := newRXDeg(t, rxDegOpt, oracle, cheap, opt)
+	e := newRXDeg(t, rxDegOpt, oracle, cheap, opt).gate() // the production degrade (§13)
 	e.s.now = clk.Now
 	e.s.probe = func(ctx context.Context, p C.Proxy, _ time.Duration) (uint16, error) {
 		if o.alive(memberOf[p.Name()], clk.Now()) {
@@ -119,7 +119,8 @@ func TestRXOutageReplay20261210(t *testing.T) {
 			e.s.mu.Lock()
 			defer e.s.mu.Unlock()
 			for _, m := range e.s.members {
-				if m.verifying {
+				// a confirm waits for the clock (the next connection or round starts it)
+				if m.verifying && (m.confirm == nil || m.confirm.running) {
 					return false
 				}
 			}

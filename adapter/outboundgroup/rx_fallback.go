@@ -58,6 +58,18 @@ const (
 	// for this long after the last check that saw it still widespread (rx_degrade.go)
 	rxWidespreadCooldown = 120 * time.Second
 	rxCooldownCheckEvery = 10 * time.Second // evidence in a cooldown checks the later members at most this often
+	// a member found bad is degraded only when it is still bad this long after its
+	// first evidence (a confirm re-probes it then); a blip shorter than that is not
+	rxDegradeConfirm = 10 * time.Second
+	// the hold of a degrade at backoff level 0 is twice the bad time, at least this and
+	// at most recover-hold
+	rxMinHold = 20 * time.Second
+	// an outage shorter than this needs rxShortChecks passing rounds, at most
+	// rxShortInterval apart, instead of recover-checks at recover-interval
+	rxShortOutage   = 60 * time.Second
+	rxShortChecks   = 3
+	rxShortInterval = 10 * time.Second
+	rxRegressTick   = 5 * time.Second // the regression scheduler's tick (members are measured at their own interval)
 )
 
 type rxFallback struct {
@@ -120,6 +132,13 @@ type rxMember struct {
 	level       int // backoff level of the hold
 	hold        time.Duration
 
+	badSince  time.Time     // first evidence of the current bad episode (cue, member proof)
+	lastBad   time.Time     // its last failing observation (verification, confirm, regression round)
+	epEnd     time.Time     // the end of its last episode: older member proofs are not evidence
+	lastHold  time.Duration // the hold of its last return: a degrade within twice that backs off
+	lastRound time.Time     // its last regression round
+	confirm   *rxConfirm    // a degrade waiting for its confirm (the member is suspect meanwhile)
+
 	reg       rxRegKey // the path the passing rounds were measured on
 	regLeaf   string   // a streak carried over a reload: the name of its node (rx_carry.go)
 	regPasses int
@@ -145,9 +164,12 @@ type rxFb struct {
 	now              func() time.Time
 	probe            func(ctx context.Context, p C.Proxy, timeout time.Duration) (uint16, error)
 	newTicker        func(d time.Duration) (<-chan time.Time, func())
-	noScheduler      bool   // tests drive regression rounds themselves
-	verifyDone       func() // tests: called after each verification
-	checkDone        func() // tests: called after each cooldown check
+	noScheduler      bool                            // tests drive regression rounds themselves
+	verifyDone       func()                          // tests: called after each verification
+	checkDone        func()                          // tests: called after each cooldown check
+	after            func(d time.Duration, f func()) // time.AfterFunc; tests drive confirms themselves
+	degradeConfirm   time.Duration                   // rxDegradeConfirm; 0: no confirm gate (tests)
+	fixedHold        bool                            // tests: recover-hold and recover-checks for every degrade, backoff window backoffWindow (rx8 before §13)
 	regressParallel  int
 	reverifyQuiet    time.Duration
 	memberProofTTL   time.Duration
@@ -232,6 +254,8 @@ func newRXFb(f *Fallback, opt FallbackOption) *rxFb {
 		backoffResetTime: rxBackoffReset,
 		cooldown:         rxWidespreadCooldown,
 		checkEvery:       rxCooldownCheckEvery,
+		degradeConfirm:   rxDegradeConfirm,
+		after:            func(d time.Duration, f func()) { time.AfterFunc(d, f) },
 		members:          map[string]*rxMember{},
 		avoid:            map[string]map[string]time.Time{},
 		listening:        map[*URLTest]struct{}{},

@@ -1071,7 +1071,7 @@ PMTU 黑洞和代理冻结的症状是：连接已经过了握手，发出新请
    - 对 (F, M) 的每个 target：做 `memberProof(M, target, "", nil)` 的锁内部分（抽出为 `proveLocked`，语义不变），并调用 `memberCue(M, target, nil)`（≥2 个域名或 ≥3 个目标时升级为验证，沿用原规则）。不直接调 `memberProof`，是因为它每个 target 写一行 Info，而这里要求每个聚合一行。
    - 冷却期内不回避（与 `memberProof` 一致），线索照常（冷却期内线索变成 check，与中继一致）。
    - `memberCue` 原来的 Debug 日志对 `rescuer` 直接调 `Name()`，nil 会 panic；改成 nil 时写 `M stalled for T`。`cue`、`verify`、`controls`、`check` 本来就处理 nil rescuer。
-5. **确认门**（`runConfirm`，第三个提交改过，见下面"确认门改为此刻仍未回答"）：`stalls := stalling(M)`，`stillBad := 全部路径失败 || 握手失败 || stalls != nil`。`stalling`：采样器最近一次扫描发布的快照里，(M, F) 此刻仍未回答的连接覆盖 ≥2 个不同目标（域名和 IP 前缀都算）。**已回避的目标也算**：聚合自己的那些连接到确认时还挂着，正是成员仍然坏的证据（pmtu-vision 下它们永远等不到回包）。确认细节里加 `still unanswered on t011.lab, t012.lab`。第五个提交起，stillBad 只因这一项时不当场决定，8 s 后只就这一项再看一次（见下面"只因此刻仍未回答不好时，8 s 后再看一次"）。
+5. **确认门**（`runConfirm`，第三个提交改过，见下面"确认门改为此刻仍未回答"）：`stalls := stalling(M)`，`stillBad := 全部路径失败 || 握手失败 || stalls != nil`。`stalling`：采样器最近一次扫描发布的快照里，(M, F) 此刻仍未回答的连接覆盖 ≥2 个不同目标（域名和 IP 前缀都算）。**已回避的目标也算**：聚合自己的那些连接到确认时还挂着，正是成员仍然坏的证据（pmtu-vision 下它们永远等不到回包）。确认细节里加 `still unanswered on t011.lab, t012.lab`。第五个提交起，stillBad 只因这一项时不当场决定，8 s 后只就这一项再看一次（见下面"只因此刻仍未回答不好时，8 s 后再看一次"）。第九个提交起，成员是 url-test 时只算经它当前节点的连接，降级成员的聚合不算证据（见下面"卡顿证据按成员当前的节点算"）。
 6. **control 护栏**（设计 §2.4）：确认时 control 自己（以 control 的名字查 (control, F)）此刻也有 ≥2 个目标的连接未回答，就不算通过的 control（`used = nil`），走原来"没有 control 通过"的分支（`refutedAt`，不降级）。只加在 `runConfirm` 已有的"control 现在仍可用"检查里；`verify` 第一次选 control 时没有加。
 7. **全局护栏**（设计 §2.4）：`rxFb.stallAt`（成员名 → 最近一次聚合的时间，超过检测器窗口 30 s 就删）。一个成员的聚合到来时，窗口内已有**另一个**成员的聚合：
    - 按 verify 里 widespread 结论的做法：未在冷却就 `coolStartLocked`（作废进行中的验证和确认），`coolUntil = now + cooldown`；
@@ -1359,6 +1359,84 @@ r3：+21 s 就降级，降级时只断开 6 条，但直到故障结束每 30 s 
 - swept 在采样器 goroutine 上同步执行 `Close()`，慢的 Close 会拖慢那次扫描；没测。
 - 一个成员在两个 rx fallback 里时，各组按自己的 (M, F) 判断、断开；只在单组上测了。
 - `refutedStalls` 和 `closedLogAt` 不随重载延续（`refutedAt` 本来也不延续）。
+
+### 卡顿证据按成员当前的节点算；降级期间的聚合不算证据（第九个提交，实验室 rx8k4）
+
+实验室（187c5ac6 对 rx8i，成对，`results/*-rx8k4-p-r*/rx.log`）：pmtu-vision 新连接失败中位数 48 对 558，pmtu-blackhole 0 对 104，改善。两处回归：
+
+1. **one-node-bad、proxy-freeze**：url-test 甲骨文 里一个节点坏了（或冻住），url-test 已经换到好的节点；rx8i 从不降级 甲骨文，rx8k 每次都在 CDN 和 流媒体 里把它降级（两版新连接失败都是 0）。`one-node-bad-rx8k4-p-r1`：19:18:44 甲骨文 从 甲骨文-3 换到 甲骨文-4；19:18:46 `CDN: 甲骨文 stalled on 3 connections …`，这些 unanswered 的链全是 `甲骨文-3/甲骨文/CDN`，即旧节点上还开着的连接；验证 `0/2 failed [515 ms, 522 ms, unanswered on t003.lab, …]`：经当前节点的探测通过，却被旧节点上挂着的连接推翻；19:19:05 降级。fallback 表达的是用户的优先顺序：只在成员整体坏了时才离开它；url-test 有健康的节点、而且已经在用它，就不算坏。
+2. **blip-a-20s 回来要 154 s**（rx8i 通过）：`blip-a-20s-rx8k4-p-r1`：19:04:04 降级 甲骨文；19:04:26 `stalled on 15 connections …`、19:06:33 又一次聚合，都在降级期间，经 `memberCue → cue` 的降级分支把 `lastBad` 推到当时、清掉回归计数；19:10:25 `recovered (… bad 318s, hold 300s …)`。这些是降级之前打开的连接（keep-alive、HTTP/2）上后来挂住的请求，降级期间的断开本来就在关它们。
+
+改动：
+
+1. **当前节点**（`rx_stall.go` 的 `stallLeaf`）：成员是组（url-test 等）时，卡顿证据只算链首（`chains[0]`，叶子）是它**当前节点**的连接。当前节点 = `firstPath(M).leaf`，即验证、确认、control 已经在用的"成员下一条连接会走的节点"：rx url-test 是 `rxFirstLeaf` → `u.fast(false)`，与新连接拨号读的是同一个选择（同一个 singledo，10 s 缓存）；其他组是 `rxUnwrapLeaf`。**在做决定的那一刻读**：聚合到达时（`stalled`），以及每次调用 `stalling` 时。成员是节点（扁平组）时不变：它的所有连接都算（`stallLeaf` 返回 ""）；组给不出当前节点（nil）时也按 "" 处理。
+   - `firstPath` 可能让 url-test 重新选择（拿 url-test 自己的锁），所以不在 `rxFb.mu` 内调用：`cue` 在加锁前算好"此刻在卡"（静默期规则用），`runConfirm` 在加锁前算好 control 是否在卡（以前这两处在锁内读 hub）。锁顺序不变。
+2. **聚合带上每个请求的叶子**（`component/rxstall/detector.go`）：`AggInfo` 增加 `Events []AggConn{ID, Target, Leaf, IP}`（窗口里的 unanswered 请求，旧的在前）。`AggInfo.Through(leaf, p)` 只留经这个叶子的请求，按检测器自己的门槛（≥2 个域名或 ≥3 个 IP 前缀）重新算，不够就是 nil；检测器发聚合也改用同一个 `countAgg`，所以两边门槛一致。接收端：组成员的聚合先 `Through(当前节点)`：nil 就丢掉，只写 Debug；够就用过滤后的聚合照旧处理（回避、线索、全局护栏，Info 行里的连接数和目标也只算当前节点的）。经旧节点的目标不回避、不发线索。
+3. **此刻仍未回答**：`Conn` 增加 `Leaf`（`chains[0]`，与 ID、Target 在同一遍循环里记下，不另扫）。hub 增加 `PendingVia(pair, leaf)`（leaf 为 "" 时与 `Pending` 相同）。`stalling(M)` 改为 `PendingVia((M, F), stallLeaf(M))`，门槛仍是 ≥2 个不同目标。它用在：验证、确认、8 s 再看、control 护栏、静默期规则（`refutedStalls` 记的也是过滤后的结论）。
+4. **断开不过滤**：降级那一刻和降级期间的断开仍是 (M, F) 上所有此刻未回答的连接，不论叶子（`CloseUnanswered`、swept 都没改）：成员已经降级，这些连接反正已经坏了。
+5. **降级期间的聚合不算证据**（`stalled`）：M 在 F 里已经是 degraded 时，(M, F) 的聚合：不回避、不发线索（所以不推 `lastBad`、不清回归计数，hold 和退避与没有这次聚合时相同）、也不记入全局护栏的 `stallAt`；只写 Debug。断开照常由每次扫描的 swept 做，与聚合无关。
+
+pmtu-vision 不受影响：那里每个节点都坏，当前节点上的连接同样挂住，过滤后仍够门槛（`TestRXStallCurrentNodeStalls`）。
+
+日志（都是 Debug）：
+- `fb: m1 stalled on 4 connections to 4 targets (t001.lab, t002.lab, t003.lab, t021.lab), too few through its node l2 now: not evidence`
+- `fb: m1 stalled on 2 connections to 2 targets (t013.lab, t014.lab) while degraded: not evidence`
+
+测试（`rx_stall_leaf_test.go`、rxstall `leaf_test.go`）：
+
+| 测试 | 内容 |
+|---|---|
+| rxstall `TestRXStallAggregateThrough` | 聚合的 Events 带叶子；`Through` 只留一个叶子的请求，按域名 2 / IP 前缀 3 的门槛重算；不够、没有请求、别的叶子都是 nil |
+| rxstall `TestRXStallPendingVia` | 按叶子列目标（两条连接一个目标算一个）；"" 同 `Pending`；扁平组的叶子就是成员；返回拷贝 |
+| `TestRXStallOldNodeNotEvidence`（one-node-bad） | url-test m1 已从 l1 换到 l2；经 l1 三个目标、经 l2 一个目标挂着：聚合丢掉（Debug），不回避、不验证；另一条线索的验证：l2 通过、m1 不算在卡，驳回（`refutedStalls` false）；静默期挡住下一条线索 |
+| `TestRXStallCurrentNodeStalls`（pmtu-vision 经 url-test） | 经 l2（当前）两个目标、经 l1 一个目标挂着，探测全通过：只回避 l2 的两个目标；验证在卡 → 确认 → 卡顿单项 8 s 后再看 → 降级；断开三条（含 l1 的） |
+| `TestRXStallNodeChangedByConfirm` | 经 l2 卡、验证、确认挂起；确认前 url-test 换到 l1：l2 上仍挂着的不算，transient，不再看 |
+| `TestRXStallControlOldNodeCounts` | control m2 是 url-test，经它离开的节点 k1 挂着两个目标，经当前的 k2 通过：仍是通过的 control，m1 降级 |
+| `TestRXStallDegradedAggregateNotEvidence`（blip-a-20s） | m1 降级、一轮回归通过后，降级前打开的两条连接挂住：被断开；同一流程跑两次，一次把聚合交给组、一次不交：回避数、`lastBad`、`badSince`、回归计数相同，回来的时间相同（56 s）；一行 Debug |
+| `TestRXStallDegradedAggregateNoGuard` | 降级成员的聚合不记入全局护栏：10 s 后另一个成员的聚合按它自己的证据处理（回避、验证），不冷却 |
+
+改动的旧测试：
+- `TestRXStallResolvesMemberOfLiveRXFallback`：交给 url-test 成员 m1 的聚合原来没有请求明细，现在过滤后为空会被丢掉；改用 `rxStallAggVia`（请求经 m1 当前的节点 l1）。
+- rxstall `TestRXStallNestedMemberAggregates`、`TestRXStallPendingConns`，statistic `TestStallActDeliversAggregates`：整结构比较，加上新字段（`Events`、`Leaf`）；statistic 的那个同时断言经真实 tracker 的链，叶子是链首 `node`。
+
+红 → 绿：先做不改行为的重构（`stalling` 改收成员、两处移到锁外，仍不过滤），新测试在它上面跑：OldNodeNotEvidence（回避 4 个、验证确认挂起）、CurrentNodeStalls（回避了 t011）、NodeChangedByConfirm（确认挂起再看）、DegradedAggregateNotEvidence（交给组的那次：回避 2 → 4、`lastBad` 后移 25 s、回归计数 1 → 0、回来 56 s → 96 s；不交的那次全部通过）、DegradedAggregateNoGuard（冷却，m2 不验证）失败；ControlOldNodeCounts 在这一步之后才写，由变异 M5 证明它能抓到。加上过滤和降级检查后全部通过。
+
+变异检查（在工作树的拷贝里逐一改动，跑 rxstall、statistic 全部和 outboundgroup 的 `TestRXStall*`，改回）：
+
+| 变异 | 失败的测试 |
+|---|---|
+| M1 聚合不按叶子过滤 | OldNodeNotEvidence、CurrentNodeStalls |
+| M2 `stalling` 不按叶子过滤 | OldNodeNotEvidence、CurrentNodeStalls、NodeChangedByConfirm、ControlOldNodeCounts |
+| M3 节点成员也过滤 | ActsOnFlatMember、TwoMembersWidespread、TwoMembersApart、RecheckOnlyForStallAlone、DegradedAggregateNoGuard（这些测试交给节点成员的聚合没有请求明细；真实流量里节点成员的链首就是它自己，过滤不改变结果） |
+| M4 只有静默期规则不过滤 | OldNodeNotEvidence |
+| M5 只有 control 护栏不过滤 | ControlOldNodeCounts |
+| M6 只有验证不过滤 | OldNodeNotEvidence |
+| M7 只有确认和再看不过滤 | CurrentNodeStalls、NodeChangedByConfirm |
+| M8 确认用验证时的节点，不用此刻的 | NodeChangedByConfirm |
+| M9 去掉降级检查 | DegradedAggregateNotEvidence、DegradedAggregateNoGuard |
+| M10 降级成员的聚合仍记入 `stallAt` | DegradedAggregateNoGuard |
+| M11 `Pending` 的 Conn 不带叶子 | rxstall PendingConns、PendingVia；CurrentNodeStalls、NodeChangedByConfirm |
+| M12 窗口里的叶子取链尾 | rxstall NestedMemberAggregates、AggregateThrough；statistic ActDeliversAggregates；CurrentNodeStalls、NodeChangedByConfirm |
+| M13 `Through` 不看叶子 | rxstall AggregateThrough；OldNodeNotEvidence、CurrentNodeStalls |
+| M14 `countAgg` 只看域名 | rxstall AggregateIPs、AggregateThrough |
+| M15 `PendingVia` 不看叶子 | rxstall PendingVia；OldNodeNotEvidence、CurrentNodeStalls、NodeChangedByConfirm、ControlOldNodeCounts |
+
+`gofmt`、`go vet` 通过；`go test -race -count=1 ./component/rxstall ./tunnel/statistic ./adapter/outboundgroup` 全部通过。
+
+复杂度：生产代码（不计注释和空行）新增 93、删除 38，净增 55；其中约 20 行是把检测器的计数挪进 `countAgg`。
+
+回放：两份冻结 trace（`/tmp/rx8k-mut/ws-frozen.jsonl` d3fee360…、`router-frozen.jsonl` 6af35637…）的报告与上一次（第六个提交）逐字相同：ws unanswered 326（known-slow 308）、aggregate 0；router unanswered 620（known-slow 520）、aggregate 0。聚合的门槛与发出条件没变，只多带了请求明细。
+
+开销：`BenchmarkPending2000`，没有未回答：约 10.6 µs、0 分配（不变）；20 条未回答：约 18.1 µs、64 次分配、10.9 KB（上次记录 17.3 µs、64 次、8.4 KB；多的是每条 Conn 多一个字符串头）。聚合窗口里有事件的对，每次扫描多拷一份请求切片（以前也每次建三个 map）；没有 unanswered 时没有额外开销。
+
+未验证 / 疑点：
+- 都没有在实验室跑。
+- url-test 刚换节点时聚合到达：窗口里大多是旧节点的事件，过滤后可能不够门槛被丢掉，而检测器已经给这一对记了 fired，30 s 内不再报；新节点上的卡顿最多晚 30 s 才聚合（这期间 `stalling` 在验证、确认里照样按当前节点起作用）。
+- 名字匹配：链首是叶子节点的名字（实验室日志 `chain=甲骨文-3/甲骨文/CDN` 证实），与 `firstPath` 叶子的 `Name()` 比。某种组若给不出真正的叶子（`Unwrap` 停在中间，例如 relay），名字对不上，过滤后什么都不剩，这个成员就没有第 2 层证据了（偏向不降级）。我们的配置里成员是节点或 rx url-test。
+- 降级期间的聚合不记入全局护栏：这是我从"不算证据"推出来的，协调方没有明说。一个成员降级后，另一个成员 30 s 内的聚合不再算 widespread，按它自己的证据走（仍要过验证和 control）。blip-ab 这类两个成员同时坏的场景，可能因此多降级一个成员；没测。
+- 回来以后：降级期间那些请求的 unanswered 事件在检测器窗口里最多留 30 s；成员恰好在这 30 s 内回来，下一次扫描可能用这些旧事件聚合，重新开始验证。没处理（实验室 blip-a-20s r1 最后一次 unanswered 在回来前约 85 s）。
+- one-node-bad 里旧节点上挂着的连接不会被断开（成员没有降级），按原来的方式等应用超时，与 rx8i 相同。
+- 静默期规则现在每次 `cue` 都先读一次当前节点和 hub（以前只在静默期内才读）；只在线索路径上，没测开销。
 
 ### 回放
 

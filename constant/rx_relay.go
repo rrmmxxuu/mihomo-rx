@@ -58,3 +58,10 @@ func RXCoordinatedFrom(ctx context.Context) bool {
 type RXRetirer interface {
 	RXRetire()
 }
+
+// RXHandOver is implemented by groups whose rx state a reload carries over: after the
+// group is retired, the tunnel hands its state to the group of the same name that
+// replaced it (plain values; the new group keeps no reference to the old one).
+type RXHandOver interface {
+	RXHandOver(next ProxyAdapter)
+}

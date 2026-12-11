@@ -1,20 +1,26 @@
 package tunnel
 
-// mihomo-rx (rx8): groups replaced by a reload stop their background work.
+// mihomo-rx (rx8): groups replaced by a reload stop their background work and hand
+// their state to the group of the same name in the new configuration.
 
 import (
 	C "github.com/metacubex/mihomo/constant"
 )
 
 // rxRetire retires the groups of old that are not in current (by identity): their
-// schedulers and probes stop. Established connections are not touched.
+// schedulers and probes stop. Established connections are not touched. A retired group
+// then hands its state to the group of the same name in current, if any.
 func rxRetire(old, current map[string]C.Proxy) {
 	for name, p := range old {
-		if q, ok := current[name]; ok && q == p {
+		q, ok := current[name]
+		if ok && q == p {
 			continue
 		}
-		if r, ok := p.Adapter().(C.RXRetirer); ok {
+		if r, isRetirer := p.Adapter().(C.RXRetirer); isRetirer {
 			r.RXRetire()
+		}
+		if h, isHandOver := p.Adapter().(C.RXHandOver); isHandOver && ok && q != nil {
+			h.RXHandOver(q.Adapter())
 		}
 	}
 }

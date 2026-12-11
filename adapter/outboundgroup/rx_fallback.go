@@ -121,6 +121,7 @@ type rxMember struct {
 	hold        time.Duration
 
 	reg       rxRegKey // the path the passing rounds were measured on
+	regLeaf   string   // a streak carried over a reload: the name of its node (rx_carry.go)
 	regPasses int
 	regDelays []uint16
 
@@ -177,6 +178,7 @@ type rxFb struct {
 	coolUntil   time.Time                          // widespread cooldown: evidence only checks the later members
 	checking    bool                               // a cooldown check runs
 	lastCheck   time.Time
+	inherited   map[string]rxMemberCarry // member name -> state a reload carried over, not adopted yet
 }
 
 func newRXFb(f *Fallback, opt FallbackOption) *rxFb {
@@ -348,6 +350,11 @@ func (s *rxFb) pinnedLocked(views []rxView) C.Proxy {
 // behind a known name.
 func (s *rxFb) memberLocked(p C.Proxy) *rxMember {
 	m := s.members[p.Name()]
+	if m == nil {
+		if m = s.adoptLocked(p); m != nil {
+			return m
+		}
+	}
 	if m == nil || m.p != p {
 		m = &rxMember{p: p}
 		s.members[p.Name()] = m
@@ -356,7 +363,11 @@ func (s *rxFb) memberLocked(p C.Proxy) *rxMember {
 }
 
 func (s *rxFb) peekLocked(p C.Proxy) *rxMember {
-	if m := s.members[p.Name()]; m != nil && m.p == p {
+	m := s.members[p.Name()]
+	if m == nil {
+		return s.adoptLocked(p) // a member seen for the first time: its carried state
+	}
+	if m.p == p {
 		return m
 	}
 	return nil

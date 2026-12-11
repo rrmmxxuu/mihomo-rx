@@ -907,7 +907,7 @@ func (s *rxFb) degradeLocked(ms *rxMember, now time.Time) {
 	ms.hold = s.recoverHold * []time.Duration{2, 5, 10}[ms.level] / 2
 	ms.state = rxDegraded
 	ms.degradedAt = now
-	ms.reg, ms.regPasses, ms.regDelays = rxRegKey{}, 0, nil
+	ms.reg, ms.regPasses, ms.regDelays, ms.regLeaf = rxRegKey{}, 0, nil, ""
 }
 
 // --- regression -----------------------------------------------------------------------
@@ -954,7 +954,7 @@ func (s *rxFb) anyDegradedLocked() bool {
 			return true
 		}
 	}
-	return false
+	return s.carriedDegradedLocked()
 }
 
 // regressRound measures every degraded member once; it reports whether any member is
@@ -1032,6 +1032,10 @@ func (s *rxFb) regressResult(p C.Proxy, path rxPath, r rxMeasured, gen uint64, p
 		return
 	}
 	key := rxRegKey{leaf: path.leaf, sel: path.sel, gen: gen}
+	if !moved && ms.reg.leaf == nil && ms.regLeaf != "" && ms.regLeaf == path.leaf.Name() {
+		ms.reg = key // a streak carried over a reload goes on: the same node by name
+	}
+	ms.regLeaf = ""
 	if moved || ms.reg != key { // the member's path changed: a streak is of one path
 		ms.reg, ms.regPasses, ms.regDelays = rxRegKey{}, 0, nil
 		if moved {

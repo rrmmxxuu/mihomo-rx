@@ -1078,7 +1078,12 @@ PMTU 黑洞和代理冻结的症状是：连接已经过了握手，发出新请
    - 窗口内有聚合的每个成员，最近一分钟的回避都收回（`unavoidLocked(name, now−memberProofTTL)`）；
    - 这次聚合不回避、不发线索；写一行 Info。
    - 不设 `lastCheck`（没有做过 check），下一条线索可以立刻 check。已经降级的成员不会因此恢复。
-8. **续期**（设计 §3，`regressRound`）：回归轮的握手失败时，`renew(M, addr)` 把样本为 addr 的那一条回避的时间重置为现在，样本保留。按样本找目标（一个主机只属于一个注册域名），这样 `shakeAddrLocked` 的签名和 §17 的测试不用改。冷却期内不续（与 `memberProof` 一致）。日志不变。
+8. **续期**（设计 §3，`regressRound`，第二个提交按协调方的决定补全）：
+   - 回归轮里经 M 的握手失败时，**同一个握手再经一个 control 做一次**：`controls()` 给出的第一个可作 control 的后位成员（与验证用的是同一个列表：后位、可用、不在同一节点），经它当前的节点（`firstPath`），在同一个探测名额里。
+   - control 握手成功：这一轮失败（同以前），`renew` 把样本为 addr 的那条回避的时间重置为现在，样本保留，并记为 M 的"续期目标"（`rxMember.renewed`）。按样本找目标（一个主机只属于一个注册域名），这样 `shakeAddrLocked` 的签名和 §17 的测试不用改。冷却期内不续（与 `memberProof` 一致），这一轮仍算失败。
+   - control 握手也失败，或者没有可用的 control：这个目标对所有人都不通（或者拒绝这种握手，参见 Codex 关于 ALPN 的发现），说明不了 M。删掉 M 在这个目标上的 TLS 样本（以后不再用它握手），不续期，这一轮由 204 决定。
+   - **1 个域名也继续**：≥2 个域名的门槛（`shakeAddrLocked`）只管"开始握手检查"。`shakeAddrLocked` 返回空时，回归轮改用续期目标的样本（`renewedAddrLocked`：那条回避仍有效且仍有样本）。于是只要握手经 M 失败、经 control 成功，这一个目标就能一直让检查继续下去。确认时（`runConfirm`）不用续期目标，门槛不变。
+   - `renewed` 在每次降级（`degradeLocked`）时清空，只在本段降级内有效；成员回来时 `unavoidLocked(badSince)` 收回续过期的回避。不随重载延续。
 9. **开关**：`SMARTLITE_STALL`，启动时读一次，去空白、不分大小写：`off` 关闭（没有采样器）；`shadow` 只记日志（rx8j 的行为）；其他任何值（包括空、`on`、`act`、拼错）都是 `act`，默认。启动时记一行 `[SmartLite] stall detector: <mode>`（在 statistic 包 init 时写，log 的 observable 在那之前已经在消费）。
 
 ### 日志
@@ -1088,6 +1093,8 @@ PMTU 黑洞和代理冻结的症状是：连接已经过了握手，发出新请
 - 确认降级：`fb: m1 degraded (failed for 2 targets, verified: 1/1 failed [failed], control m2 80 ms; still failing 10s after the first evidence [120 ms, stalls on c.example, d.example since the verification], control m2 80 ms), ...`
 - 检测器自己的聚合行改为 `[SmartLite] stall: aggregate M in F: N connections to K targets unanswered (shadow|act)`：shadow 为 Info（同 rx8j），act 为 Debug（动作由接收端以 Info 记录，(leaf, ut) 一类无人处理的键不刷屏）。
 - `memberCue` 对 stall 线索写 Debug：`fb: m1 stalled for a.example`。
+- 回归轮握手失败，经 control 成功：`fb: m1 round on m1 failed: the probe passed (120 ms), the handshake with cdn.b.example:443 did not (...), through m2 it did: avoidance renewed`（§17 那一行的前半段不变）。
+- 经 control 也失败：`fb: m1 round on m1: the handshake with cdn.b.example:443 failed (...), through m2 too (...): inconclusive, its sample dropped`；没有 control 时 `through m2` 换成 `no control`。
 - 实验室里可以 grep `stalled on`、`stalls on`。
 
 ### 测试
@@ -1107,9 +1114,12 @@ PMTU 黑洞和代理冻结的症状是：连接已经过了握手，发出新请
 | `TestRXStallConfirmStillStalling` | 确认时 204 通过、仍在卡 2 个新目标：降级，日志带 `stalls on` |
 | `TestRXStallConfirmNotStalling`（反例） | 只有 1 个新目标、都在验证之前、都是已回避目标、别的成员的卡顿：仍是 transient |
 | `TestRXStallControlStalling` | control 自己在卡：不降级（`refutedAt`）；只卡 1 个目标：照常降级 |
-| `TestRXStallRenewOnFailedHandshake` | 回归握手失败：被握手的 b.example 续期、样本保留，a.example 不动；握手通过：不续期 |
+| `TestRXStallRenewOnFailedHandshake` | 回归握手失败（经 control 成功）：被握手的 b.example 续期、样本保留，a.example 不动；握手通过：不续期 |
+| `TestRXStallRenewKeepsBrokenMemberOut` | rxTwoDomains 之后路径一直坏：a.example 到期后只靠续期的 b.example 继续握手，开始回归后 12 min（证据后 13m10s）仍是降级（以前在 10m50s 回来）；修好后按正常轮数回来 |
+| `TestRXStallRegressTargetDownForAll` | 目标经 control 也握手失败：两个样本都删掉、不续期，回来的时间与没有任何证据时完全相同；日志 `inconclusive` |
 
 改动的旧测试：
+- `rx_pmtu_test.go` 的 `rxPMTUEnv`：control m2 原来拨号就被拒（`rxRefused`），现在连到自己的一个 TLS 服务端 `tgt.ctl`（默认正常，测试可以让它也坏）。原因：回归握手失败时要经 control 再握一次；m2 拨不通就永远是"不确定"。确认时的测试不经 m2 拨号，不受影响；`TestRXPMTURegressHeld` 照旧通过（经 m2 的握手成功，回避续期，轮次失败）。
 - `detector_test.go` 的 `conn()` 默认链从 `[leaf, member, group]` 改为扁平的 `[member, group]`。原因：按相邻对分键后，三元素链会同时聚合 (leaf, member) 和 (member, group)，计数类测试（TwoDomains、IPs、Rearms…）会数到 2。这些测试测的是阈值和窗口，不是分键；分键由 keying_test.go 单独测。`TestAggregateTwoDomains` 的断言从 `Member == "member/group"` 改为 `Member == "member"`、`Group == "group"`。
 - statistic `TestStallDisabled`、`TestStallStartStop`：开关参数从 bool 改为模式；启动时多一行模式日志。
 
@@ -1124,7 +1134,11 @@ PMTU 黑洞和代理冻结的症状是：连接已经过了握手，发出新请
 | 确认门去掉 `|| stalls != nil` | ConfirmStillStalling |
 | 全局护栏（`if false && other != ""`） | TwoMembersWidespread |
 | 分键退回 `chains[1:]` | rxstall：FlatGroup…、NestedMember…、Pairs、Window、TwoDomains；statistic：ActDelivers…、ShadowDelivers… |
-| 去掉续期 | RenewOnFailedHandshake |
+| 去掉续期（第一个提交时） | RenewOnFailedHandshake |
+| 去掉 1 个域名的继续（`renewedAddrLocked` 不用） | RenewKeepsBrokenMemberOut（10m50s 回来） |
+| 去掉 control 护栏（经 M 失败就续期、判失败） | RegressTargetDownForAll；RenewKeepsBrokenMemberOut 也失败，但只是日志里 control 名字不对 |
+| 不确定时不删样本 | RegressTargetDownForAll |
+| 续期时不重置时间（只记续期目标） | RenewKeepsBrokenMemberOut、RenewOnFailedHandshake |
 | 去掉 control 卡顿检查 | ControlStalling |
 | 恢复 `rescuer.Name()` 无条件调用 | ActsOnFlatMember（nil pointer panic） |
 
@@ -1141,11 +1155,14 @@ PMTU 黑洞和代理冻结的症状是：连接已经过了握手，发出新请
 
 ### 复杂度
 
-生产代码净增约 220 行（不计注释和空行：新增 257，删除 37），设计预算约 215 行。其中约 15 行是把 `memberProof` 的锁内部分原样挪到 `proveLocked`。
+生产代码净增约 220 行（不计注释和空行：新增 257，删除 37），设计预算约 215 行。其中约 15 行是把 `memberProof` 的锁内部分原样挪到 `proveLocked`。第二个提交（续期补全与 control 护栏）再净增 34 行（新增 42，删除 8），合计约 254 行，超出预算约 40 行，超出部分就是这项补全。
 
 ### 未做 / 未验证 / 疑点
 
-- **续期在这个流程里不起作用（重要）**。按设计只续被握手的那一个目标。但 §17 的握手要求至少 2 个仍有效的域名回避（`shakeAddrLocked`）：另一个域名的回避 10 min 到期后只剩 1 个，回归轮不再握手，204 通过，成员回来；回来时 `unavoidLocked(badSince)` 又把续过期的那条一起收回。临时测试（未提交）：`rxPMTUDegraded(rxTwoDomains)` 之后路径一直坏，每 5 s 一轮，有续期和没有续期都在证据后 10m50s 回来，回来时路径仍然是坏的。要真正有效，需要放宽回归轮的 ≥2 域名门槛（比如有续过期的样本时允许 1 个），或者续期全部带样本的域名回避。两者都超出已批准的设计，没有做，等决定。
+- 第一个提交里的续期不起作用：§17 的握手要求 ≥2 个域名回避，另一个到期后回归轮不再握手，成员在证据后 10m50s 回来，路径仍然是坏的（有没有续期都一样）。第二个提交按协调方的决定补上"续期目标单独让检查继续"和 control 护栏（见修改第 8 条），`TestRXStallRenewKeepsBrokenMemberOut` 固定了这个场景。
+- control 护栏只试第一个 control，它恰好也坏（或者到这个目标的路也不通）时，按"不确定"处理：删样本、这一轮由 204 决定。这偏向放成员回来。没有 control（其他成员都不可用）时同样按不确定处理。
+- 经 control 的握手占的是 M 那一轮的探测名额，一轮最多多一次握手；失败的那一次要等超时（探测超时，默认 2 s）。
+- blip、flap、12-10 回放的数字（连接、失败、降级、退避、握手次数 2/6/6/18/0/3）与第一个提交完全相同。
 - stall 证据的回避没有 TLS 样本（设计规定 addr 为 ""），而 `proveLocked` 对没有样本的证明会删掉这个目标已有的样本（§17 的规则：新回避不能配旧样本）。所以一个目标先被中继证明（有样本）、后来又被 stall 聚合覆盖，它的样本就没了，握手可选的样本变少。
 - 全局护栏在第二个成员的聚合到来时才生效：第一个成员可能已经因为自己的聚合降级（确认窗口 10 s，护栏窗口 30 s），护栏不会撤销已经发生的降级，只作废还在等的验证和确认。
 - control 护栏只在确认时检查；`verify` 第一次选 control 时没有检查。

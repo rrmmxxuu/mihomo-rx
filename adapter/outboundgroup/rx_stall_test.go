@@ -248,3 +248,51 @@ func TestRXStallRenewOnFailedHandshake(t *testing.T) {
 	require.Len(t, tgt.handshakes(), 1)
 	assert.Equal(t, b0, at(e, "b.example"), "the handshake passed: not renewed")
 }
+
+// §20 follow-up: the path broken for good after rxTwoDomains. a.example's avoidance
+// expires 10 minutes after the evidence; the renewed b.example alone keeps the
+// regression handshake going (it passes through the control m2), so m1 stays degraded
+// past that (before: back at 10m50s, still broken) and returns once the path heals.
+func TestRXStallRenewKeepsBrokenMemberOut(t *testing.T) {
+	e, m1, tgt := rxPMTUDegraded(t, rxTwoDomains)
+	logs := rxCaptureFresh(t)
+	start := e.clk.Now() // 70 s after the evidence
+	tgt.broken.Store(true)
+	e.pr.set("m1", 120)
+	for e.clk.Now().Sub(start) < 12*time.Minute {
+		e.round(5 * time.Second)
+		require.Equal(t, rxDegraded, e.member(m1).state, "%v after the evidence", e.clk.Now().Sub(start)+70*time.Second)
+	}
+	assert.False(t, rxAvoided(e.s, m1, "a.example"), "expired: not renewed")
+	assert.True(t, rxAvoided(e.s, m1, "b.example"), "renewed")
+	assert.NotEmpty(t, tgt.ctl.handshakes(), "through the control")
+	logs.wait(t, "fb: m1 round on m1 failed: the probe passed (120 ms), the handshake with cdn.b.example:443 did not (")
+	logs.wait(t, "), through m2 it did: avoidance renewed")
+
+	tgt.broken.Store(false)
+	healed := e.clk.Now()
+	e.recoverNow(m1, 5*time.Second, "m1")
+	assert.LessOrEqual(t, e.member(m1).recoveredAt.Sub(healed), 5*rxDefaultRecoverInterval+5*time.Second)
+}
+
+// The guard: a target that fails through the control too is down for everyone (or
+// rejects these handshakes): no evidence against m1. Its sample is dropped, nothing is
+// renewed, the round is the probe's - m1 returns when it does without any evidence.
+func TestRXStallRegressTargetDownForAll(t *testing.T) {
+	run := func(evidence func(e *rxDegEnv, m1, m2 C.Proxy), breakAll bool) (time.Duration, *rxDegEnv, *rxLogs) {
+		e, m1, tgt := rxPMTUDegraded(t, evidence)
+		logs := rxCaptureFresh(t)
+		tgt.broken.Store(breakAll)
+		tgt.ctl.broken.Store(breakAll)
+		return e.recoverNow(m1, 5*time.Second, "m1"), e, logs
+	}
+	baseTook, _, _ := run(nil, false)
+	took, e, logs := run(rxTwoDomains, true)
+	assert.Equal(t, baseTook, took, "not held")
+	e.s.mu.Lock()
+	assert.Empty(t, e.s.avoidAddr, "both samples dropped")
+	e.s.mu.Unlock()
+	logs.wait(t, "fb: m1 round on m1: the handshake with cdn.b.example:443 failed (")
+	logs.wait(t, "), through m2 too (")
+	logs.wait(t, "): inconclusive, its sample dropped")
+}

@@ -44,6 +44,7 @@ type rxPMTUTarget struct {
 	mu     sync.Mutex
 	snis   []string
 	dialed []string
+	ctl    *rxPMTUTarget // rxPMTUEnv: the server the control m2's node reaches (healthy unless broken)
 }
 
 var (
@@ -141,7 +142,8 @@ func (c *rxPMTUConn) Write(b []byte) (int, error) {
 func rxPMTUEnv(t *testing.T, evidence func(e *rxDegEnv, m1, m2 C.Proxy)) (*rxDegEnv, C.Proxy, *rxPMTUTarget) {
 	t.Helper()
 	tgt := newRXPMTUTarget(t)
-	m1, m2 := rxLeaf("m1", tgt.dial, 100), rxLeaf("m2", rxRefused, 100)
+	tgt.ctl = newRXPMTUTarget(t) // a regression handshake is also tried through the control (§20)
+	m1, m2 := rxLeaf("m1", tgt.dial, 100), rxLeaf("m2", tgt.ctl.dial, 100)
 	e := newRXDeg(t, rxDegOpt, m1, m2).gate()
 	e.s.probeTimeout = 300 * time.Millisecond
 	if evidence != nil {

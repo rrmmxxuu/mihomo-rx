@@ -148,6 +148,7 @@ type rxMember struct {
 
 	lastSample time.Time // newest outer test sample seen
 	proofs     []rxProof // member proofs of the last minute
+	renewed    string    // the target a failed regression handshake renewed (rx_degrade.go renew)
 }
 
 // rxFb is the rx8 state of one fallback group. It belongs to one configuration

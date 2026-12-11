@@ -48,6 +48,7 @@ package outboundgroup
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -681,18 +682,49 @@ func (s *rxFb) shakeAddrLocked(name string, now time.Time) string {
 	return addr
 }
 
-// renew restarts member name's avoidance whose handshake sample is addr (one target: a
-// host has one registrable domain), its sample kept: the target handshake through the
-// member failed again (layer 2 design §3). Not in a widespread cooldown: nobody is blamed.
-func (s *rxFb) renew(name, addr string) {
+// renew settles a regression round's failed target handshake with addr through member p
+// (layer 2 design §3) on its avoidance with that sample (one target: a host has one
+// registrable domain). The control's handshake passing, the avoidance restarts, its
+// sample kept, as p's renewed target (renewedAddrLocked); not in a widespread cooldown,
+// when nobody is blamed. Failing too, the target is down for everyone (or rejects these
+// handshakes): its sample goes, it says nothing of p.
+func (s *rxFb) renew(p C.Proxy, addr string, ctlOK bool) {
 	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	ms := s.peekLocked(p)
 	for t, a := range s.avoidAddr {
-		if _, ok := s.avoid[t][name]; ok && a[name] == addr && !s.coolingLocked(now) {
-			s.avoid[t][name] = now
+		if _, ok := s.avoid[t][p.Name()]; !ok || a[p.Name()] != addr {
+			continue
+		}
+		if !ctlOK {
+			s.unAddrLocked(t, p.Name())
+		} else if ms != nil && !s.coolingLocked(now) {
+			s.avoid[t][p.Name()] = now
+			ms.renewed = t
 		}
 	}
+}
+
+// renewedAddrLocked is the sample of member ms's renewed target while that avoidance
+// lives: the regression's handshake goes on with it after fewer than rxEscalateTargets
+// domains are left (the gate is for starting the check, shakeAddrLocked); "" for none.
+func (s *rxFb) renewedAddrLocked(ms *rxMember, now time.Time) string {
+	at, ok := s.avoid[ms.renewed][ms.p.Name()]
+	if ms.renewed == "" || !ok || now.Sub(at) > rxTargetTTL {
+		return ""
+	}
+	return s.avoidAddr[ms.renewed][ms.p.Name()]
+}
+
+// shakeControl is the target handshake through the first later member that may serve as
+// a control (controls); an error when there is none.
+func (s *rxFb) shakeControl(m C.Proxy, mine rxPath, addr string) (string, error) {
+	ctls, _, _ := s.controls(m, nil, []rxPath{mine})
+	if len(ctls) == 0 {
+		return "no control", errors.New("no later member to compare with")
+	}
+	return "through " + ctls[0].p.Name(), s.handshake(s.ctx, ctls[0].path.leaf, addr, s.probeTimeout)
 }
 
 // avoidedSinceLocked counts the targets member name was proven bad for after since.
@@ -1498,6 +1530,7 @@ func (s *rxFb) degradeLocked(ms *rxMember, now time.Time) {
 	ms.degradedAt = now
 	ms.lastRound = time.Time{}
 	ms.reg, ms.regPasses, ms.regDelays, ms.regLeaf = rxRegKey{}, 0, nil, ""
+	ms.renewed = "" // of an earlier episode
 }
 
 // --- regression -----------------------------------------------------------------------
@@ -1573,7 +1606,11 @@ func (s *rxFb) regressRound() bool {
 			}
 			m.lastRound = now
 			degraded = append(degraded, p)
-			addrs = append(addrs, s.shakeAddrLocked(p.Name(), now))
+			addr := s.shakeAddrLocked(p.Name(), now)
+			if addr == "" {
+				addr = s.renewedAddrLocked(m, now)
+			}
+			addrs = append(addrs, addr)
 		}
 	}
 	// members that left the group (or were replaced by a provider update) keep no
@@ -1611,11 +1648,19 @@ probes:
 			if addr != "" && r.within(s.goodDelay) && s.ctx.Err() == nil {
 				// a passing 204 says nothing of full-size segments (§17): the round passes
 				// only with the target handshake too, in the same probe slot
+				// only, failing, if it passes through a control (a target down for everyone
+				// would hold the member forever)
 				if err := s.handshake(s.ctx, path.leaf, addr, s.probeTimeout); err != nil && s.ctx.Err() == nil {
-					r.err = err
-					s.renew(p.Name(), addr)
-					log.Infoln("[SmartLite] %s: %s round on %s failed: the probe passed (%d ms), the handshake with %s did not (%v)",
-						s.f.Name(), p.Name(), path.leaf.Name(), d, addr, err)
+					via, cerr := s.shakeControl(p, path, addr)
+					s.renew(p, addr, cerr == nil)
+					if cerr == nil {
+						r.err = err
+						log.Infoln("[SmartLite] %s: %s round on %s failed: the probe passed (%d ms), the handshake with %s did not (%v), %s it did: avoidance renewed",
+							s.f.Name(), p.Name(), path.leaf.Name(), d, addr, err, via)
+					} else {
+						log.Infoln("[SmartLite] %s: %s round on %s: the handshake with %s failed (%v), %s too (%v): inconclusive, its sample dropped",
+							s.f.Name(), p.Name(), path.leaf.Name(), addr, err, via, cerr)
+					}
 				}
 			}
 			<-s.sem

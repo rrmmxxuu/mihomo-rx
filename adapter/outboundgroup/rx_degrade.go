@@ -1061,11 +1061,13 @@ func (s *rxFb) verify(m C.Proxy, id, gen, cg uint64, why string, rescuer C.Proxy
 		ms.badSince = sampleAt
 	}
 	ms.lastBad = sampleAt
-	if due := ms.badSince.Add(s.degradeConfirm); s.degradeConfirm > 0 && sampleAt.Before(due) {
+	if due := ms.badSince.Add(s.degradeConfirm); s.degradeConfirm > 0 && (sampleAt.Before(due) || bad < len(paths)) {
 		// the gate: degraded only if still bad at due, by a sample of its own taken
 		// then (a failing sample from before due, the controls having taken until
 		// after it, is measured again at once); suspect until then, so new connections
-		// start after it (the relay protects every connection anyway)
+		// start after it (the relay protects every connection anyway). Bad by the stall
+		// term alone (a path passing), always: the confirm's stall re-check and its
+		// control guard apply however old the first evidence is (Codex rx8k review)
 		at := due
 		if at.Before(now) {
 			at = now

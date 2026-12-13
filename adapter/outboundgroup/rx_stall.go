@@ -26,7 +26,12 @@ package outboundgroup
 // that their applications retry now, on the next member; a degrade moves only new
 // connections. While M stays degraded, every sweep closes those unanswered since
 // (requests that hang later on connections opened before the degrade: HTTP/2,
-// keep-alive). Nothing else closes: not an avoidance, a verification, a transient.
+// keep-alive). A relay's proof against M for one target (memberProof: a new connection to
+// it got no reply through M, the next member answered) closes the connections through
+// (M, F) to that target unanswered right now (rx8l: real 12-12 23:44, two YouTube API
+// connections hung 2m10s on a member avoided for their target, one target, no aggregate,
+// until the member's degrade). Nothing else closes: not an aggregate's avoidance, a
+// verification, a transient.
 
 import (
 	"fmt"
@@ -181,6 +186,14 @@ func (s *rxFb) stallLeaf(m C.Proxy) string {
 func (s *rxFb) closeUnanswered(m C.Proxy) {
 	if n, ts := rxstall.CloseUnanswered(rxstall.Pair{Member: m.Name(), Group: s.f.Name()}); n > 0 {
 		log.Infoln("[SmartLite] %s: closed %d unanswered connection(s) through %s (%s)", s.f.Name(), n, m.Name(), rxCapList(ts, 5))
+	}
+}
+
+// closeUnansweredTo closes member m's connections to target unanswered right now (a
+// relay proved m bad for target; no lock held).
+func (s *rxFb) closeUnansweredTo(m C.Proxy, target string) {
+	if n := rxstall.CloseUnansweredTo(rxstall.Pair{Member: m.Name(), Group: s.f.Name()}, target); n > 0 {
+		log.Infoln("[SmartLite] %s: closed %d unanswered connection(s) through %s to %s", s.f.Name(), n, m.Name(), target)
 	}
 }
 

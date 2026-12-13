@@ -282,7 +282,8 @@ func rxPruneProofs(proofs []rxProof, now time.Time, ttl time.Duration) []rxProof
 // memberProof: the relay proved member m bad for one connection to target (a later
 // member answered, m's attempts gave no reply up to the plan's deadline or failed
 // outright). m is avoided for that target for 10 minutes - not in a widespread cooldown,
-// when nobody is blamed. (The connection gave its member cue already: a proof is a cue.)
+// when nobody is blamed - and its connections to that target unanswered right now are
+// closed (rx8l, rx_stall.go). (The connection gave its member cue already: a proof is a cue.)
 // addr is the connection's host:port when the target is a domain that answered TLS
 // (rxShakeAddr), kept with the avoidance for the target handshake (§17); "" for none.
 func (s *rxFb) memberProof(m C.Proxy, target, addr string, rescuer C.Proxy) {
@@ -302,6 +303,7 @@ func (s *rxFb) memberProof(m C.Proxy, target, addr string, rescuer C.Proxy) {
 		return
 	}
 	log.Infoln("[SmartLite] %s: %s failed for %s, avoiding it for that target", s.f.Name(), m.Name(), target)
+	s.closeUnansweredTo(m, target)
 }
 
 // proveLocked is a member proof's avoidance of target for member name, with addr as its

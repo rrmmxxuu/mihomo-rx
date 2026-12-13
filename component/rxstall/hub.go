@@ -6,7 +6,8 @@ package rxstall
 // unanswered at its last sweep; the sink and Pending are read from other goroutines. In
 // act mode the sampler also sets the closer: a degrade closes its member's connections
 // unanswered right now (CloseUnanswered), and so does every sweep after it while the
-// member is degraded (SetSwept).
+// member is degraded (SetSwept); a relay's proof against a member for one target closes
+// its connections to that target unanswered right now (CloseUnansweredTo, rx8l).
 
 import (
 	"sort"
@@ -95,7 +96,20 @@ func SetCloser(f func(id string, down int64) bool) {
 // without an answer; it returns how many it closed and their distinct targets, sorted.
 // The closer is called without the hub's lock. A connection closed already is not
 // closed, nor counted, again.
-func CloseUnanswered(p Pair) (n int, targets []string) {
+func CloseUnanswered(p Pair) (n int, targets []string) { return closeWhere(p, "") }
+
+// CloseUnansweredTo is CloseUnanswered of the connections to target alone (a target key)
+// - rx8l: a relay proved the member bad for that target.
+func CloseUnansweredTo(p Pair, target string) int {
+	if target == "" {
+		return 0
+	}
+	n, _ := closeWhere(p, target)
+	return n
+}
+
+// closeWhere closes p's connections unanswered to target ("": any).
+func closeWhere(p Pair, target string) (n int, targets []string) {
 	hub.mu.RLock()
 	f, w := hub.closer, hub.pending[p]
 	hub.mu.RUnlock()
@@ -103,7 +117,7 @@ func CloseUnanswered(p Pair) (n int, targets []string) {
 		return 0, nil
 	}
 	for _, c := range w.Conns {
-		if !f(c.ID, c.Down) {
+		if (target != "" && c.Target != target) || !f(c.ID, c.Down) {
 			continue
 		}
 		n++

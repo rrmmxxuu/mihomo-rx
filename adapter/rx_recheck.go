@@ -73,6 +73,12 @@ func RXColdProbe(ctx context.Context, through C.Proxy, url string, expectedStatu
 	return rxMeasure(C.WithRXProbe(ctx), through, url, expectedStatus, false)
 }
 
+// RXProbe (rx8m) is RXColdProbe timed as the group tests are: with UnifiedDelay, the
+// second request of the connection (the scale of the panel and of the url-test scores).
+func RXProbe(ctx context.Context, through C.Proxy, url string, expectedStatus utils.IntRanges[uint16]) (uint16, error) {
+	return rxMeasure(C.WithRXProbe(ctx), through, url, expectedStatus, UnifiedDelay.Load())
+}
+
 func rxMeasure(ctx context.Context, through C.Proxy, url string, expectedStatus utils.IntRanges[uint16], unifiedDelay bool) (uint16, error) {
 	addr, err := urlToMetadata(url)
 	if err != nil {

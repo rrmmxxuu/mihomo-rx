@@ -53,6 +53,7 @@ import (
 type rxCarry struct {
 	failover, degrade bool
 	goodDelay         time.Duration
+	slowGood          time.Duration // rx8m
 	recoverHold       time.Duration
 	members           map[string]rxMemberCarry
 	coolUntil         time.Time
@@ -73,6 +74,7 @@ type rxMemberCarry struct {
 	regLeaf     string // the node of the streak
 	regPasses   int
 	regDelays   []uint16
+	slow        bool // rx8m: degraded as too slow
 }
 
 // rxCarryMaxAge is how long after it was taken a carried member state may be adopted.
@@ -99,6 +101,7 @@ func (s *rxFb) snapshot() *rxCarry {
 		failover:    s.failover,
 		degrade:     s.degrade,
 		goodDelay:   s.goodDelay,
+		slowGood:    s.slowGood,
 		recoverHold: s.recoverHold,
 		members:     make(map[string]rxMemberCarry, len(s.members)+len(s.inherited)),
 		coolUntil:   s.coolUntil,
@@ -120,6 +123,7 @@ func (s *rxFb) snapshot() *rxCarry {
 			badSince:    m.badSince,
 			lastBad:     m.lastBad,
 			lastHold:    m.lastHold,
+			slow:        m.slow && m.state == rxDegraded,
 		}
 		if m.state != rxDegraded || s.fixedHold { // a confirm in flight is not carried: nor is its episode
 			mc.badSince, mc.lastBad = time.Time{}, time.Time{}
@@ -199,7 +203,11 @@ func (s *rxFb) adopt(c *rxCarry) {
 			}
 			degraded = true
 		}
-		if c.goodDelay != s.goodDelay { // a streak measured against another good-delay
+		if mc.slow && s.slowDelay == 0 { // rx8m switched off: it returns as any degraded member
+			mc.slow = false
+			mc.regLeaf, mc.regPasses, mc.regDelays = "", 0, nil
+		}
+		if c.goodDelay != s.goodDelay || (mc.slow && c.slowGood != s.slowGood) { // a streak measured against another limit
 			mc.regLeaf, mc.regPasses, mc.regDelays = "", 0, nil
 		}
 		if s.inherited == nil {
@@ -297,6 +305,7 @@ func (s *rxFb) adoptLocked(p C.Proxy) *rxMember {
 		regLeaf:     mc.regLeaf,
 		regPasses:   mc.regPasses,
 		regDelays:   mc.regDelays,
+		slow:        mc.slow,
 	}
 	s.members[p.Name()] = m
 	return m

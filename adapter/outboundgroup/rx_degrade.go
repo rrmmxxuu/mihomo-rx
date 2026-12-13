@@ -249,6 +249,7 @@ func (s *rxFb) observe(proxies []C.Proxy) {
 	for _, c := range cues {
 		s.cue(c.p, c.why, nil)
 	}
+	s.rxSlowCue(proxies, now) // rx8m (rx_slow.go)
 }
 
 func rxSampleText(h C.DelayHistory) string {
@@ -1645,6 +1646,7 @@ func (s *rxFb) regressRound() bool {
 	}
 	var degraded []C.Proxy
 	var addrs []string // their target handshakes (§17), "" for none
+	var slows []bool   // degraded as too slow (rx_slow.go): measured on the group tests' scale
 	current := make(map[string]struct{}, len(proxies))
 	for _, p := range proxies {
 		current[p.Name()] = struct{}{}
@@ -1659,6 +1661,7 @@ func (s *rxFb) regressRound() bool {
 				addr = s.renewedAddrLocked(m, now)
 			}
 			addrs = append(addrs, addr)
+			slows = append(slows, m.slow && s.slowDelay > 0)
 		}
 	}
 	// members that left the group (or were replaced by a provider update) keep no
@@ -1686,14 +1689,27 @@ probes:
 		case <-s.ctx.Done():
 			break probes
 		}
-		p, addr := p, addrs[i]
+		p, addr, slow := p, addrs[i], slows[i]
 		path := s.firstPath(p)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			d, err := s.probe(s.ctx, path.leaf, s.probeTimeout)
+			var d uint16
+			var err error
+			limit := s.goodDelay
+			if slow {
+				// its url-test takes its fastest node first, when within slow-good-delay
+				// and its own is not (rx_slow.go): that node is what the round measures
+				if s.slowBest(p) {
+					path = s.firstPath(p)
+				}
+				d, err = s.uprobe(s.ctx, path.leaf)
+				limit = s.slowGood
+			} else {
+				d, err = s.probe(s.ctx, path.leaf, s.probeTimeout)
+			}
 			r := rxMeasured{path: path, delay: d, err: err}
-			if addr != "" && r.within(s.goodDelay) && s.ctx.Err() == nil {
+			if addr != "" && r.within(limit) && s.ctx.Err() == nil {
 				// a passing 204 says nothing of full-size segments (§17): the round passes
 				// only with the target handshake too, in the same probe slot
 				// only, failing, if it passes through a control (a target down for everyone
@@ -1746,7 +1762,11 @@ func (s *rxFb) regressResult(p C.Proxy, path rxPath, r rxMeasured, gen uint64, p
 		}
 		ms.reg = key
 	}
-	if !r.within(s.goodDelay) {
+	limit := s.goodDelay
+	if ms.slow && s.slowDelay > 0 {
+		limit = s.slowGood // rx8m: back within slow-good-delay (rx_slow.go)
+	}
+	if !r.within(limit) {
 		ms.regPasses, ms.regDelays = 0, nil
 		ms.lastBad = now
 		s.mu.Unlock()
@@ -1796,6 +1816,7 @@ func (s *rxFb) regressResult(p C.Proxy, path rxPath, r rxMeasured, gen uint64, p
 	ms.state = rxGood
 	ms.recoveredAt = now
 	ms.reg, ms.regPasses, ms.regDelays = rxRegKey{}, 0, nil
+	ms.slow, ms.slowAt = false, now // rx8m: not checked again at once
 	from := s.lastCarrier
 	s.mu.Unlock()
 

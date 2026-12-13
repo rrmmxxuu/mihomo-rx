@@ -149,6 +149,10 @@ type rxMember struct {
 	regPasses int
 	regDelays []uint16
 
+	slow       bool      // rx8m: degraded as too slow - it returns by the slow-good-delay, on the group tests' scale
+	slowAt     time.Time // rx8m: the end of its last too-slow check that did not degrade it
+	slowSeen   time.Time // rx8m: the newest sample that started a too-slow check
+	slowRun    bool      // rx8m: a too-slow check runs
 	lastSample time.Time // newest outer test sample seen
 	proofs     []rxProof // member proofs of the last minute
 	renewed    string    // the target a failed regression handshake renewed (rx_degrade.go renew)
@@ -187,8 +191,12 @@ type rxFb struct {
 	observeInterval  time.Duration
 	backoffWindow    time.Duration
 	backoffResetTime time.Duration
-	cooldown         time.Duration // rxWidespreadCooldown
-	checkEvery       time.Duration // rxCooldownCheckEvery
+	cooldown         time.Duration                                        // rxWidespreadCooldown
+	checkEvery       time.Duration                                        // rxCooldownCheckEvery
+	slowDelay        time.Duration                                        // rx8m (rx_slow.go): a member slower than this on every node is too slow; 0: off
+	slowGood         time.Duration                                        // rx8m: the next member, and a too-slow member's return, within this
+	uprobe           func(ctx context.Context, p C.Proxy) (uint16, error) // rx8m: one measurement on the scale of the group tests
+	slowWait         func(d time.Duration) bool                           // rx8m: waits d, false when the group retires; tests replace it
 
 	ctx    context.Context // cancelled by RXRetire
 	cancel context.CancelFunc
@@ -296,6 +304,26 @@ func newRXFb(f *Fallback, opt FallbackOption) *rxFb {
 		return adapter.RXColdProbe(ctx, p, f.testUrl, s.expected)
 	}
 	s.handshake = rxTargetHandshake
+	if opt.SlowDelay > 0 && opt.Degrade {
+		s.slowDelay = time.Duration(opt.SlowDelay) * time.Millisecond
+		s.slowGood = s.slowDelay * 3 / 5
+		if opt.SlowGoodDelay > 0 && opt.SlowGoodDelay < opt.SlowDelay {
+			s.slowGood = time.Duration(opt.SlowGoodDelay) * time.Millisecond
+		}
+	}
+	s.uprobe = func(ctx context.Context, p C.Proxy) (uint16, error) {
+		return rxSlowShared(ctx, p, f.testUrl, s.expected)
+	}
+	s.slowWait = func(d time.Duration) bool {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			return true
+		case <-s.ctx.Done():
+			return false
+		}
+	}
 	s.newTicker = func(d time.Duration) (<-chan time.Time, func()) {
 		t := time.NewTicker(d)
 		return t.C, t.Stop

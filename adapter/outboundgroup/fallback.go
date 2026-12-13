@@ -22,6 +22,8 @@ type FallbackOption struct {
 	RecoverInterval int  `group:"recover-interval,omitempty"`
 	RecoverChecks   int  `group:"recover-checks,omitempty"`
 	RecoverHold     int  `group:"recover-hold,omitempty"`
+	SlowDelay       int  `group:"slow-delay,omitempty"`      // rx8m, rx_slow.go; 0: off
+	SlowGoodDelay   int  `group:"slow-good-delay,omitempty"` // rx8m; default 3/5 of slow-delay
 }
 
 type Fallback struct {

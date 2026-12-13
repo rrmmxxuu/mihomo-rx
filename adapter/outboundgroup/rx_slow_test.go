@@ -2,6 +2,7 @@ package outboundgroup
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -186,4 +187,26 @@ func TestRXSlowFailureDegradeUnchanged(t *testing.T) {
 		e.round(15 * time.Second)
 	}
 	assert.Equal(t, rxGood, e.member(e.m1).state)
+}
+
+// Every node is measured (the router's 甲骨文 has 44): the only fast one, the 40th, keeps
+// the member.
+func TestRXSlowScansEveryNode(t *testing.T) {
+	nodes := make([]C.Proxy, 40)
+	for i := range nodes {
+		nodes[i] = rxLeaf(fmt.Sprintf("n%02d", i), rxRefused, uint16(100+i))
+	}
+	inner, m1 := rxInner(t, "m1", nodes...)
+	m2 := rxLeaf("b", rxRefused, 100)
+	e := &rxSlowEnv{rxDegEnv: newRXDeg(t, rxSlowOpt, m1, m2), inner: inner, m1: m1, m2: m2, m1f: m1}
+	e.s.uprobe = func(ctx context.Context, p C.Proxy) (uint16, error) { return e.pr.probe(ctx, p, 0) }
+	e.s.slowWait = func(time.Duration) bool { return true }
+	for i := range nodes {
+		e.pr.set(fmt.Sprintf("n%02d", i), 700)
+	}
+	e.pr.set("n39", 150, "b", 100)
+	e.slowTest(800)
+	assert.NotEqual(t, rxDegraded, e.member(m1).state)
+	assert.Equal(t, "n39", inner.rxFirstLeaf().Name())
+	assert.Len(t, e.pr.callList(), 40)
 }

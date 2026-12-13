@@ -46,8 +46,9 @@ const (
 	rxSlowConfirm      = 10 * time.Second // the second measurement of a too-slow check
 	rxSlowQuiet        = 30 * time.Second // after a check that did not degrade
 	rxSlowShare        = 5 * time.Second  // a node's measurement serves every group this long
-	rxSlowProbeTimeout = 5 * time.Second
-	rxSlowMaxNodes     = 12 // of one member, measured at once
+	rxSlowProbeTimeout = 3 * time.Second  // as the group tests (timeout 3000): slower is over slow-delay anyway
+	rxSlowMaxNodes     = 64               // of one member (the router's 甲骨文 has 44): every one is measured
+	rxSlowParallel     = 8                // probes of one member's scan at a time
 )
 
 // rxSlowCue looks at the member carrying the traffic (s.observe, degrade on): its newest
@@ -136,11 +137,14 @@ func (s *rxFb) slowNodes(m C.Proxy) []rxSlowNode {
 	}
 	out := make([]rxSlowNode, len(leaves))
 	var wg sync.WaitGroup
+	sem := make(chan struct{}, rxSlowParallel)
 	for i, l := range leaves {
 		i, l := i, l
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
 			d, err := s.uprobe(s.ctx, l)
 			out[i] = rxSlowNode{leaf: l, delay: d, err: err}
 		}()

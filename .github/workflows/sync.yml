@@ -1,7 +1,13 @@
 # Rebase the rx patch onto the newest upstream stable tag, test, build, release.
 #
 # Branches: rx = upstream stable tag + patch commits; rx-ci (default) = this workflow.
-# Releases: rx-v<upstream>.<n>; assets mihomo-linux-amd64-compatible-<tag>.gz (the name
+# Releases: v<upstream>.<y>-smartlite (e.g. v1.19.35.1-smartlite), y = SMARTLITE below: our own
+# version, independent of upstream. A new upstream tag keeps y; a change of ours bumps y (by hand,
+# here). Before 2026-12: rx-v<upstream>.<n>.
+# Tags start with v like upstream's, and upstream's build/test/cmfa workflows (on the rx commits)
+# run on any pushed v* tag. Only this job may create them: a tag pushed with GITHUB_TOKEN starts
+# no workflow. Never push a v* tag to origin by hand.
+# Assets mihomo-linux-amd64-compatible-<tag>.gz (the name
 # clash-for-linux builds from MIHOMO_DOWNLOAD_BASE + MIHOMO_VERSION) and
 # mihomo-linux-amd64-v3-<tag>.gz (OpenClash update-mihomo-core, workstation),
 # mihomo-windows-amd64-v3-<tag>.zip (Clash Party sidecar) and mihomo-darwin-arm64-<tag>.gz.
@@ -28,6 +34,7 @@ concurrency:
 env:
   UPSTREAM: https://github.com/MetaCubeX/mihomo.git
   GH_REPO: ${{ github.repository }} # gh would otherwise pick the `upstream` remote
+  SMARTLITE: "1" # our version y: bump it, in its own commit, to release a change of ours
 
 jobs:
   sync:
@@ -77,17 +84,19 @@ jobs:
           upstream="${{ steps.tags.outputs.latest }}"
           head=$(git rev-parse HEAD)
           git fetch --tags origin
-          # a release tag already on this exact commit: nothing to do unless forced
-          existing=$(git tag -l "rx-${upstream}.*" --points-at "$head" | sort -V | tail -1)
-          if [ -n "$existing" ] && [ "${{ inputs.force }}" != "true" ]; then
-            echo "up to date: $existing"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            exit 0
+          tag="${upstream}.${SMARTLITE}-smartlite"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            if [ "$(git rev-parse "$tag^{commit}")" = "$head" ]; then
+              echo "up to date: $tag"
+              [ "${{ inputs.force }}" = "true" ] && { echo "::error::$tag is already released; bump SMARTLITE to rebuild"; exit 1; }
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::rx changed under $upstream but $tag exists: bump SMARTLITE in sync.yml"
+            exit 1
           fi
-          n=$(git tag -l "rx-${upstream}.*" | sed "s/^rx-${upstream}\.//" | sort -n | tail -1)
-          n=$(( ${n:-0} + 1 ))
-          echo "tag=rx-${upstream}.${n}" >> "$GITHUB_OUTPUT"
-          echo "version=${upstream}-rx${n}" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$tag" >> "$GITHUB_OUTPUT"
           echo "skip=false" >> "$GITHUB_OUTPUT"
 
       - name: Setup Go
@@ -101,8 +110,8 @@ jobs:
         if: steps.rel.outputs.skip != 'true'
         run: |
           set -euo pipefail
-          go vet ./adapter/... ./constant/...
-          go test -race -count=1 ./adapter/... ./constant/...
+          go vet ./adapter/... ./constant/... ./tunnel/... ./component/rxstall/...
+          go test -race -count=1 ./adapter/... ./constant/... ./tunnel/... ./component/rxstall/...
 
       - name: Build (linux-amd64 v1+v3, windows-amd64-v3, darwin-arm64)
         if: steps.rel.outputs.skip != 'true'
@@ -144,7 +153,7 @@ jobs:
           git tag "$tag" HEAD
           git push origin "refs/tags/$tag"
           {
-            echo "Upstream: [${{ steps.tags.outputs.latest }}](https://github.com/MetaCubeX/mihomo/releases/tag/${{ steps.tags.outputs.latest }}) + rx patch"
+            echo "SmartLite ${SMARTLITE} on upstream [${{ steps.tags.outputs.latest }}](https://github.com/MetaCubeX/mihomo/releases/tag/${{ steps.tags.outputs.latest }})"
             echo
             echo '```'
             git log --oneline "${{ steps.tags.outputs.latest }}..HEAD"

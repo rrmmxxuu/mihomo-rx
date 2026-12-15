@@ -217,13 +217,23 @@ func (s *rxFb) slowUsable(m C.Proxy, nodes []rxSlowNode) (usable bool, cur C.Pro
 // now (nodes), with a node within slow-delay now, takes the fastest one. One measurement
 // is not enough: at peak a node's probe now and then takes several times its usual
 // delay, and the next one is usually fine again.
-func (s *rxFb) slowMove(m C.Proxy, prev, nodes []rxSlowNode) {
+// It moves only from was, the node it was on at the first measurement, measured over
+// slow-delay both times, and only while the check's group generation holds (a pin or a
+// reload during the wait stops it).
+func (s *rxFb) slowMove(m C.Proxy, gen uint64, was C.Proxy, prev, nodes []rxSlowNode) {
 	usable, cur := s.slowUsable(m, nodes)
-	if !usable || cur == nil {
+	if !usable || cur == nil || cur != was {
 		return
 	}
-	if p := rxSlowFind(prev, cur); p == nil || p.within(s.slowDelay) {
-		return // another node than the one measured slow before
+	p, n := rxSlowFind(prev, cur), rxSlowFind(nodes, cur)
+	if p == nil || p.within(s.slowDelay) || n == nil {
+		return // not measured slow twice
+	}
+	s.mu.Lock()
+	stale := s.retired || s.gen != gen || s.f.selected != ""
+	s.mu.Unlock()
+	if stale {
+		return
 	}
 	u := m.Adapter().(*URLTest)
 	best := nodes[0]
@@ -300,16 +310,20 @@ func (s *rxFb) slowCheck(m C.Proxy, gen uint64) {
 	if s.ctx.Err() != nil {
 		return
 	}
-	if usable, cur := s.slowUsable(m, first); usable {
+	usable, was := s.slowUsable(m, first)
+	if usable {
 		// its url-test on a node over slow-delay: moved only when a second measurement,
 		// rxSlowConfirm later, finds that node still over it
-		if cur != nil && s.slowWait(rxSlowConfirm) {
+		if was != nil && s.slowWait(rxSlowConfirm) {
 			again := s.slowNodes(m)
 			if s.ctx.Err() == nil {
-				s.slowMove(m, first, again)
+				s.slowMove(m, gen, was, first, again)
 			}
 		}
 		return
+	}
+	if u, ok := m.Adapter().(*URLTest); ok {
+		was = u.rxFirstLeaf() // every node over slow-delay, this one too
 	}
 	next, nr := s.slowNext(m)
 	if next == nil || !nr.within(s.slowGood) {
@@ -329,7 +343,7 @@ func (s *rxFb) slowCheck(m C.Proxy, gen uint64) {
 		return
 	}
 	if usable, _ := s.slowUsable(m, again); usable {
-		s.slowMove(m, first, again) // its node was over slow-delay in the first one too
+		s.slowMove(m, gen, was, first, again)
 		return
 	}
 	next2, nr2 := s.slowNext(m)

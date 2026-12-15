@@ -112,6 +112,13 @@ func TestRXSlowInGroupConfirm(t *testing.T) {
 	e3.slowTest(640)
 	assert.Equal(t, "a2", e3.inner.rxFirstLeaf().Name())
 	assert.NotEqual(t, rxDegraded, e3.member(e3.m1).state)
+
+	// a pin of the fallback during the wait: the url-test is not moved
+	e4 := newRXSlow(t, rxSlowOpt)
+	e4.pr.set("a1", 650, "a2", 180, "b", 120)
+	e4.onWait = func() { require.NoError(t, e4.f.Set("b")) }
+	e4.slowTest(640)
+	assert.Equal(t, "a1", e4.inner.rxFirstLeaf().Name())
 }
 
 // The next member not within slow-good-delay: everything is slow, nothing moves; and a

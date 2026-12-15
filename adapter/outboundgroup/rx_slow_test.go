@@ -78,7 +78,7 @@ func TestRXSlowOtherNodeKeepsMember(t *testing.T) {
 	assert.NotEqual(t, rxDegraded, e.member(e.m1).state)
 	assert.Equal(t, "a2", e.inner.rxFirstLeaf().Name())
 	assert.Equal(t, "m1", e.firstMember())
-	logs.wait(t, "fb: m1 too slow on a1 (650 ms), its node a2 180 ms: switched to it")
+	logs.wait(t, "fb: m1 too slow on a1 (650 ms, then 650 ms), its node a2 180 ms: switched to it")
 
 	// within slow-delay but over slow-good-delay is usable too: no degrade
 	e2 := newRXSlow(t, rxSlowOpt)
@@ -86,6 +86,32 @@ func TestRXSlowOtherNodeKeepsMember(t *testing.T) {
 	e2.slowTest(640)
 	assert.NotEqual(t, rxDegraded, e2.member(e2.m1).state)
 	assert.Equal(t, "a2", e2.inner.rxFirstLeaf().Name())
+}
+
+// One slow measurement of its node is not enough: fine again rxSlowConfirm later, m1
+// stays on it; and a node within slow-delay only in the first measurement is not taken.
+func TestRXSlowInGroupConfirm(t *testing.T) {
+	e := newRXSlow(t, rxSlowOpt)
+	e.pr.set("a1", 650, "a2", 180, "b", 120)
+	e.onWait = func() { e.pr.set("a1", 250) }
+	e.slowTest(640)
+	assert.Equal(t, "a1", e.inner.rxFirstLeaf().Name())
+	assert.NotEqual(t, rxDegraded, e.member(e.m1).state)
+
+	e2 := newRXSlow(t, rxSlowOpt)
+	e2.pr.set("a1", 650, "a2", 180, "b", 120)
+	e2.onWait = func() { e2.pr.set("a2", 700) }
+	e2.slowTest(640)
+	assert.Equal(t, "a1", e2.inner.rxFirstLeaf().Name())
+	assert.NotEqual(t, rxDegraded, e2.member(e2.m1).state, "one round of every node over: no degrade")
+
+	// every node over first, a2 within at the confirm: a1 was over twice, a2 taken
+	e3 := newRXSlow(t, rxSlowOpt)
+	e3.pr.set("a1", 650, "a2", 700, "b", 120)
+	e3.onWait = func() { e3.pr.set("a2", 180) }
+	e3.slowTest(640)
+	assert.Equal(t, "a2", e3.inner.rxFirstLeaf().Name())
+	assert.NotEqual(t, rxDegraded, e3.member(e3.m1).state)
 }
 
 // The next member not within slow-good-delay: everything is slow, nothing moves; and a
@@ -208,5 +234,5 @@ func TestRXSlowScansEveryNode(t *testing.T) {
 	e.slowTest(800)
 	assert.NotEqual(t, rxDegraded, e.member(m1).state)
 	assert.Equal(t, "n39", inner.rxFirstLeaf().Name())
-	assert.Len(t, e.pr.callList(), 40)
+	assert.Len(t, e.pr.callList(), 80, "every node, twice (the confirm)")
 }

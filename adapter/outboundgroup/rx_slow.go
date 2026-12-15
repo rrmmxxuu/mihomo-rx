@@ -9,8 +9,11 @@ package outboundgroup
 //     when set, as the panel) took more than slow-delay;
 //   - a check measures every node of the member (all of a url-test's, the member's one
 //     path else), on the same scale. One within slow-delay clears it: a url-test member
-//     whose current node is over slow-delay takes that node at once (rxCommitLeaf), the
-//     member keeps the traffic. Nothing is degraded while one of its nodes is usable;
+//     whose current node is over slow-delay takes that node (rxCommitLeaf) when a second
+//     measurement rxSlowConfirm later finds its node still over slow-delay and one within
+//     it (at peak a probe now and then takes several times the node's usual delay, the
+//     next one fine); the member keeps the traffic. Nothing is degraded while one of its
+//     nodes is usable;
 //   - else the member the traffic would go to next (the next eligible one) is measured
 //     on its next connection's node: over slow-good-delay (default 3/5 of slow-delay),
 //     nothing happens (a slowdown everywhere: moving gains nothing, 30 s quiet);
@@ -188,31 +191,55 @@ func (s *rxFb) slowNext(m C.Proxy) (C.Proxy, rxSlowNode) {
 	return next, rxSlowNode{leaf: leaf, delay: d, err: err}
 }
 
-// slowUsable acts on a measurement with a node of m within slow-delay: a url-test member
-// on a node over slow-delay takes the fastest one. It reports whether there was one.
-func (s *rxFb) slowUsable(m C.Proxy, nodes []rxSlowNode) bool {
+// slowUsable looks at a measurement of m's nodes: usable, one is within slow-delay; and
+// when m is a url-test on a node over slow-delay (cur), it would take the fastest one.
+func (s *rxFb) slowUsable(m C.Proxy, nodes []rxSlowNode) (usable bool, cur C.Proxy) {
 	if len(nodes) == 0 || !nodes[0].within(s.slowDelay) {
-		return false
+		return false, nil
 	}
 	u, ok := m.Adapter().(*URLTest)
 	if !ok {
-		return true
+		return true, nil
 	}
-	cur := u.rxFirstLeaf()
-	best := nodes[0]
-	if cur == nil || cur == best.leaf {
-		return true
+	cur = u.rxFirstLeaf()
+	if cur == nil || cur == nodes[0].leaf {
+		return true, nil
 	}
 	for _, n := range nodes {
 		if n.leaf == cur && n.within(s.slowDelay) {
-			return true // its own node is fine now
+			return true, nil // its own node is fine now
 		}
 	}
-	if u.rxCommitLeaf(best.leaf) && u.rxFirstLeaf() == best.leaf {
-		log.Infoln("[SmartLite] %s: %s too slow on %s (%s), its node %s: switched to it",
-			s.f.Name(), m.Name(), cur.Name(), rxSlowOf(nodes, cur), best)
+	return true, cur
+}
+
+// slowMove: url-test member m, measured on cur over slow-delay before (prev) and again
+// now (nodes), with a node within slow-delay now, takes the fastest one. One measurement
+// is not enough: at peak a node's probe now and then takes several times its usual
+// delay, and the next one is usually fine again.
+func (s *rxFb) slowMove(m C.Proxy, prev, nodes []rxSlowNode) {
+	usable, cur := s.slowUsable(m, nodes)
+	if !usable || cur == nil {
+		return
 	}
-	return true
+	if p := rxSlowFind(prev, cur); p == nil || p.within(s.slowDelay) {
+		return // another node than the one measured slow before
+	}
+	u := m.Adapter().(*URLTest)
+	best := nodes[0]
+	if u.rxCommitLeaf(best.leaf) && u.rxFirstLeaf() == best.leaf {
+		log.Infoln("[SmartLite] %s: %s too slow on %s (%s, then %s), its node %s: switched to it",
+			s.f.Name(), m.Name(), cur.Name(), rxSlowOf(prev, cur), rxSlowOf(nodes, cur), best)
+	}
+}
+
+func rxSlowFind(nodes []rxSlowNode, leaf C.Proxy) *rxSlowNode {
+	for i := range nodes {
+		if nodes[i].leaf == leaf {
+			return &nodes[i]
+		}
+	}
+	return nil
 }
 
 // slowBest is a regression round's look at a url-test member degraded as too slow: its
@@ -237,15 +264,14 @@ func (s *rxFb) slowBest(m C.Proxy) bool {
 }
 
 func rxSlowOf(nodes []rxSlowNode, leaf C.Proxy) string {
-	for _, n := range nodes {
-		if n.leaf == leaf {
-			if n.err != nil || n.delay == 0 {
-				return "failed"
-			}
-			return fmt.Sprintf("%d ms", n.delay)
-		}
+	n := rxSlowFind(nodes, leaf)
+	switch {
+	case n == nil:
+		return "not measured"
+	case n.err != nil || n.delay == 0:
+		return "failed"
 	}
-	return "not measured"
+	return fmt.Sprintf("%d ms", n.delay)
 }
 
 func rxSlowList(nodes []rxSlowNode) string {
@@ -271,7 +297,18 @@ func (s *rxFb) slowCheck(m C.Proxy, gen uint64) {
 		s.mu.Unlock()
 	}()
 	first := s.slowNodes(m)
-	if s.ctx.Err() != nil || s.slowUsable(m, first) {
+	if s.ctx.Err() != nil {
+		return
+	}
+	if usable, cur := s.slowUsable(m, first); usable {
+		// its url-test on a node over slow-delay: moved only when a second measurement,
+		// rxSlowConfirm later, finds that node still over it
+		if cur != nil && s.slowWait(rxSlowConfirm) {
+			again := s.slowNodes(m)
+			if s.ctx.Err() == nil {
+				s.slowMove(m, first, again)
+			}
+		}
 		return
 	}
 	next, nr := s.slowNext(m)
@@ -288,7 +325,11 @@ func (s *rxFb) slowCheck(m C.Proxy, gen uint64) {
 		return
 	}
 	again := s.slowNodes(m)
-	if s.ctx.Err() != nil || s.slowUsable(m, again) {
+	if s.ctx.Err() != nil {
+		return
+	}
+	if usable, _ := s.slowUsable(m, again); usable {
+		s.slowMove(m, first, again) // its node was over slow-delay in the first one too
 		return
 	}
 	next2, nr2 := s.slowNext(m)

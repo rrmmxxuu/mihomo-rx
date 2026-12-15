@@ -34,7 +34,7 @@ concurrency:
 env:
   UPSTREAM: https://github.com/MetaCubeX/mihomo.git
   GH_REPO: ${{ github.repository }} # gh would otherwise pick the `upstream` remote
-  SMARTLITE: "1" # our version y: bump it, in its own commit, to release a change of ours
+  SMARTLITE: "2" # our version y: bump it, in its own commit, to release a change of ours
 
 jobs:
   sync:
